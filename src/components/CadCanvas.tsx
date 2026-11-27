@@ -38,7 +38,7 @@ import {
 } from '../cad/constraintFilter';
 import { computeConstraintMarkers, MarkerCategory } from '../cad/constraintMarkers';
 import { computeDocumentBounds } from '../cad/document';
-import { dist, pointToSegmentDist, Vec2 } from '../cad/math';
+import { computeSegmentAngleGeometry, dist, dot, pointToSegmentDist, Vec2 } from '../cad/math';
 import { computeSmartRecommendations } from '../cad/smartRecommendations';
 import {
   ArcEntity,
@@ -1347,15 +1347,120 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
           const e1 = doc.entities[c.entities[0]] as LineEntity | undefined;
           const e2 = doc.entities[c.entities[1]] as LineEntity | undefined;
           if (e1?.type === 'LINE' && e2?.type === 'LINE') {
-            const m1 = worldToScreen(
-              (doc.points[e1.p1].x + doc.points[e1.p2].x) / 2,
-              (doc.points[e1.p1].y + doc.points[e1.p2].y) / 2
-            );
-            const m2 = worldToScreen(
-              (doc.points[e2.p1].x + doc.points[e2.p2].x) / 2,
-              (doc.points[e2.p1].y + doc.points[e2.p2].y) / 2
-            );
-            drawDimBox(c, (m1.x + m2.x) / 2, (m1.y + m2.y) / 2, `${c.value.toFixed(1)}°`, isHi);
+            const a1 = doc.points[e1.p1];
+            const a2 = doc.points[e1.p2];
+            const b1 = doc.points[e2.p1];
+            const b2 = doc.points[e2.p2];
+            if (a1 && a2 && b1 && b2) {
+              const geom = computeSegmentAngleGeometry(a1, a2, b1, b2, c.angleOrient);
+              const len1 = dist(a1, a2);
+              const len2 = dist(b1, b2);
+              const maxSegLen = Math.max(len1, len2, 1);
+
+              const v = geom.vertex;
+              const p1ProjA = v ? dot({ x: a1.x - v.x, y: a1.y - v.y }, geom.u1) : 0;
+              const p1ProjB = v ? dot({ x: a2.x - v.x, y: a2.y - v.y }, geom.u1) : 0;
+              const p2ProjA = v ? dot({ x: b1.x - v.x, y: b1.y - v.y }, geom.u2) : 0;
+              const p2ProjB = v ? dot({ x: b2.x - v.x, y: b2.y - v.y }, geom.u2) : 0;
+              const minP1 = Math.min(p1ProjA, p1ProjB);
+              const maxP1 = Math.max(p1ProjA, p1ProjB);
+              const minP2 = Math.min(p2ProjA, p2ProjB);
+              const maxP2 = Math.max(p2ProjA, p2ProjB);
+
+              const canDrawArc =
+                v !== null &&
+                Math.abs(geom.delta) > 0.02 &&
+                Math.max(minP1, minP2) < maxSegLen * 4;
+
+              if (canDrawArc && v) {
+                const sv = worldToScreen(v.x, v.y);
+                const pxPerMm = camera.scale;
+                let arcRWorld: number;
+                if (minP1 <= 1e-3 && minP2 <= 1e-3) {
+                  // Shared / crossing corner: keep arc comfortably inside the shorter physical arm
+                  const targetPx = Math.max(24, Math.min(54, Math.min(len1, len2) * pxPerMm * 0.36));
+                  arcRWorld = targetPx / Math.max(pxPerMm, 1e-4);
+                  const maxArm = Math.min(Math.max(maxP1, 0), Math.max(maxP2, 0));
+                  if (maxArm > 1e-3) {
+                    arcRWorld = Math.min(arcRWorld, maxArm * 0.85);
+                  }
+                } else {
+                  // Extrapolated corner (e.g. chamfered/disconnected lines): place arc across physical arms
+                  const startDist = Math.max(0, Math.max(minP1, minP2));
+                  arcRWorld = startDist + Math.min(len1, len2) * 0.28;
+                }
+                const arcRPx = Math.max(14, arcRWorld * pxPerMm);
+                const actualRWorld = arcRPx / Math.max(pxPerMm, 1e-4);
+
+                const sAng1 = -geom.ang1;
+                const sAng2 = -geom.ang2;
+                const anticlockwise = geom.delta > 0;
+                const stepSign = anticlockwise ? -1 : 1;
+
+                const arcPt1World = {
+                  x: v.x + actualRWorld * Math.cos(geom.ang1),
+                  y: v.y + actualRWorld * Math.sin(geom.ang1),
+                };
+                const arcPt2World = {
+                  x: v.x + actualRWorld * Math.cos(geom.ang2),
+                  y: v.y + actualRWorld * Math.sin(geom.ang2),
+                };
+                const arcPt1 = worldToScreen(arcPt1World.x, arcPt1World.y);
+                const arcPt2 = worldToScreen(arcPt2World.x, arcPt2World.y);
+
+                ctx.save();
+                ctx.strokeStyle = dimColor;
+                ctx.lineWidth = isHi ? 1.5 : 1;
+
+                // Subtle extension lines if the arc touches outside a finite segment's span
+                const drawExtensionIfNeeded = (
+                  pA: Vec2,
+                  pB: Vec2,
+                  projA: number,
+                  projB: number,
+                  arcPtScreen: Vec2
+                ) => {
+                  const lo = Math.min(projA, projB);
+                  const hi = Math.max(projA, projB);
+                  if (actualRWorld < lo - 1e-3 || actualRWorld > hi + 1e-3) {
+                    const nearest =
+                      Math.abs(projA - actualRWorld) <= Math.abs(projB - actualRWorld) ? pA : pB;
+                    const sNear = worldToScreen(nearest.x, nearest.y);
+                    ctx.save();
+                    ctx.setLineDash([3, 3]);
+                    ctx.globalAlpha = 0.65;
+                    ctx.beginPath();
+                    ctx.moveTo(sNear.x, sNear.y);
+                    ctx.lineTo(arcPtScreen.x, arcPtScreen.y);
+                    ctx.stroke();
+                    ctx.restore();
+                  }
+                };
+                drawExtensionIfNeeded(a1, a2, p1ProjA, p1ProjB, arcPt1);
+                drawExtensionIfNeeded(b1, b2, p2ProjA, p2ProjB, arcPt2);
+
+                // Angular dimension arc
+                ctx.beginPath();
+                ctx.arc(sv.x, sv.y, arcRPx, sAng1, sAng2, anticlockwise);
+                ctx.stroke();
+
+                // Dual arrowheads pointing cleanly into each physical ray
+                drawArrow(arcPt1.x, arcPt1.y, sAng1 - stepSign * (Math.PI / 2), dimColor);
+                drawArrow(arcPt2.x, arcPt2.y, sAng2 + stepSign * (Math.PI / 2), dimColor);
+                ctx.restore();
+
+                // Place angle box along the physical angle bisector
+                const chordPx = 2 * arcRPx * Math.sin(Math.abs(geom.delta) / 2);
+                const labelRPx = chordPx >= 46 ? arcRPx : arcRPx + 18;
+                const labelX = sv.x + labelRPx * Math.cos(-geom.midAng);
+                const labelY = sv.y + labelRPx * Math.sin(-geom.midAng);
+                drawDimBox(c, labelX, labelY, `${c.value.toFixed(1)}°`, isHi);
+              } else {
+                const m1 = worldToScreen((a1.x + a2.x) / 2, (a1.y + a2.y) / 2);
+                const m2 = worldToScreen((b1.x + b2.x) / 2, (b1.y + b2.y) / 2);
+                drawDimBox(c, (m1.x + m2.x) / 2, (m1.y + m2.y) / 2, `${c.value.toFixed(1)}°`, isHi);
+              }
+            }
           }
         }
       }

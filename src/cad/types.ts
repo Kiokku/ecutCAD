@@ -75,6 +75,12 @@ export interface CadConstraint {
   points?: PointId[];
   /** Dimensional value: mm for DISTANCE/RADIUS/DIAMETER, degrees for ANGLE */
   value?: number;
+  /**
+   * For ANGLE constraints: physical ray signs [+1|-1, +1|-1] applied to (p2 - p1) of
+   * entities[0] and entities[1] so both rays emanate from the corner vertex along the
+   * physical segments rather than following arbitrary endpoint drawing directions.
+   */
+  angleOrient?: [1 | -1, 1 | -1];
   /** Optional explicit anchor coordinates for FIXED constraint */
   fixedPos?: { x: number; y: number };
   /** Marked true when created by Auto-Constrain engine */

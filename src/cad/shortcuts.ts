@@ -1,30 +1,60 @@
 /**
- * Unified Constraint Eligibility & Context-Sensitive Keyboard Shortcut Resolver
+ * Unified Constraint Eligibility & Conflict-Free Keyboard Shortcut Resolver
  *
- * Allows fast keyboard-driven geometric constraint workflows without clicking toolbar buttons:
- * - C: 重合 (COINCIDENT when 2 points selected) / 圆工具 (CIRCLE fallback)
- * - P: 平行 (PARALLEL when 2 lines selected)
- * - V: 垂直 (PERPENDICULAR when 2 lines selected) / 竖直 (VERTICAL when 1 line selected) / 选择工具 (SELECT fallback)
- * - T: 相切 (TANGENT when line+round or 2 rounds selected)
- * - H: 水平 (HORIZONTAL when 1 line selected) / 平移工具 (PAN fallback)
- * - E: 相等 (EQUAL when 2 lines or 2 rounds selected)
- * - G: 共线 (COLLINEAR when 2 lines selected)
- * - O: 同心 (CONCENTRIC when 2 rounds selected)
- * - X: 固定 (FIXED when 1 point or 1 entity selected)
+ * All 20 single-key shortcuts (10 left-rail drafting/modify tools + 10 top-ribbon
+ * geometric constraints) are strictly disjoint — zero key collisions between tools
+ * and constraints, and zero duplicate keys within constraints.
+ *
+ * Left ToolRail (10 unique keys):
+ * - S: 选择 / 拖拽 (SELECT)
+ * - M: 平移视图 (PAN / Move view)
+ * - L: 直线 (LINE)
+ * - R: 矩形 (RECTANGLE)
+ * - C: 圆 (CIRCLE)
+ * - A: 圆弧 (ARC)
+ * - K: 倒角 (CHAMFER)
+ * - F: 倒圆角 (FILLET)
+ * - B: 布尔运算 (BOOLEAN)
+ * - D: 智能尺寸 (DIMENSION)
+ *
+ * Top ConstraintRibbon (10 unique keys):
+ * - H: 水平 (HORIZONTAL — 1 line)
+ * - V: 竖直 (VERTICAL — 1 line)
+ * - P: 平行 (PARALLEL — 2 lines)
+ * - N: 垂直 / 正交 (PERPENDICULAR / Normal — 2 lines)
+ * - G: 共线 (COLLINEAR — 2 lines)
+ * - O: 同心 (CONCENTRIC — 2 circles/arcs)
+ * - T: 相切 (TANGENT — line+round or 2 rounds)
+ * - E: 相等 (EQUAL — 2 lines or 2 rounds)
+ * - J: 重合 / 连接 (COINCIDENT / Join — 2 points)
+ * - X: 固定 (FIXED — 1 point or 1 entity)
  */
 
 import { CadDocument, ConstraintType, EntityId, PointId, ToolMode } from './types';
+
+export const TOOL_SHORTCUTS: Record<ToolMode, string> = {
+  SELECT: 'S',
+  PAN: 'M',
+  LINE: 'L',
+  RECTANGLE: 'R',
+  CIRCLE: 'C',
+  ARC: 'A',
+  CHAMFER: 'K',
+  FILLET: 'F',
+  BOOLEAN: 'B',
+  DIMENSION: 'D',
+};
 
 export const CONSTRAINT_SHORTCUTS: Partial<Record<ConstraintType, string>> = {
   HORIZONTAL: 'H',
   VERTICAL: 'V',
   PARALLEL: 'P',
-  PERPENDICULAR: 'V',
+  PERPENDICULAR: 'N',
   COLLINEAR: 'G',
   CONCENTRIC: 'O',
   TANGENT: 'T',
   EQUAL: 'E',
-  COINCIDENT: 'C',
+  COINCIDENT: 'J',
   FIXED: 'X',
 };
 
@@ -80,44 +110,35 @@ export type ShortcutAction =
   | { kind: 'HINT'; title: string; detail: string }
   | { kind: 'NONE' };
 
-export const TOOL_SHORTCUTS: Record<ToolMode, string> = {
-  SELECT: 'V',
-  PAN: 'H',
-  LINE: 'L',
-  RECTANGLE: 'R',
-  CIRCLE: 'C',
-  ARC: 'A',
-  CHAMFER: 'K',
-  FILLET: 'F',
-  BOOLEAN: 'B',
-  DIMENSION: 'D',
-};
+const TOOL_KEY_MAP: Record<string, ToolMode> = Object.fromEntries(
+  (Object.entries(TOOL_SHORTCUTS) as Array<[ToolMode, string]>).map(([tool, key]) => [
+    key.toLowerCase(),
+    tool,
+  ])
+);
 
-const TOOL_KEY_MAP: Record<string, ToolMode> = {
-  v: 'SELECT',
-  h: 'PAN',
-  l: 'LINE',
-  r: 'RECTANGLE',
-  c: 'CIRCLE',
-  a: 'ARC',
-  k: 'CHAMFER',
-  f: 'FILLET',
-  b: 'BOOLEAN',
-  d: 'DIMENSION',
-};
+const CONSTRAINT_KEY_MAP: Record<string, ConstraintType> = Object.fromEntries(
+  (Object.entries(CONSTRAINT_SHORTCUTS) as Array<[ConstraintType, string]>).map(
+    ([constraint, key]) => [key.toLowerCase(), constraint]
+  )
+);
 
-const DEDICATED_CONSTRAINT_HINTS: Record<string, { title: string; detail: string }> = {
+const CONSTRAINT_HINTS: Record<string, { title: string; detail: string }> = {
+  h: {
+    title: '快捷键 H：水平约束',
+    detail: '请先选中 1 条直线，再按 H 施加水平约束。',
+  },
+  v: {
+    title: '快捷键 V：竖直约束',
+    detail: '请先选中 1 条直线，再按 V 施加竖直约束。',
+  },
   p: {
     title: '快捷键 P：平行约束',
     detail: '请先按住 Shift 选中 2 条直线，再按 P 施加平行约束。',
   },
-  t: {
-    title: '快捷键 T：相切约束',
-    detail: '请先按住 Shift 选中 1 条直线与 1 个圆/圆弧（或 2 个圆/圆弧），再按 T 施加相切约束。',
-  },
-  e: {
-    title: '快捷键 E：相等约束',
-    detail: '请先按住 Shift 选中 2 条直线或 2 个圆/圆弧，再按 E 施加等长/等径约束。',
+  n: {
+    title: '快捷键 N：垂直约束',
+    detail: '请先按住 Shift 选中 2 条直线，再按 N 施加垂直（正交）约束。',
   },
   g: {
     title: '快捷键 G：共线约束',
@@ -127,6 +148,18 @@ const DEDICATED_CONSTRAINT_HINTS: Record<string, { title: string; detail: string
     title: '快捷键 O：同心约束',
     detail: '请先按住 Shift 选中 2 个圆或圆弧，再按 O 施加同心约束。',
   },
+  t: {
+    title: '快捷键 T：相切约束',
+    detail: '请先按住 Shift 选中 1 条直线与 1 个圆/圆弧（或 2 个圆/圆弧），再按 T 施加相切约束。',
+  },
+  e: {
+    title: '快捷键 E：相等约束',
+    detail: '请先按住 Shift 选中 2 条直线或 2 个圆/圆弧，再按 E 施加等长/等径约束。',
+  },
+  j: {
+    title: '快捷键 J：重合约束',
+    detail: '请先按住 Shift 选中 2 个端点，再按 J 施加重合约束。',
+  },
   x: {
     title: '快捷键 X：固定约束',
     detail: '请先选中 1 个端点或 1 个图元，再按 X 固定基准位置。',
@@ -134,80 +167,35 @@ const DEDICATED_CONSTRAINT_HINTS: Record<string, { title: string; detail: string
 };
 
 /**
- * Resolve a single-key shortcut into a constraint trigger, drafting tool switch, or helpful hint.
- * When actively in a non-SELECT tool (e.g. drawing lines or panning), left-rail tool keys (V/H/L/R/C/A/K/F/D)
- * always switch tools immediately so newly drawn auto-selected entities never hijack tool switching.
+ * Resolve a single-key shortcut into a drafting tool switch, geometric constraint trigger,
+ * or contextual hint. Tool shortcuts and constraint shortcuts are 100% disjoint, so tool
+ * switching and constraint application never conflict in any mode.
  */
 export function resolveKeyboardShortcut(
   rawKey: string,
   doc: CadDocument,
   selectedEntities: EntityId[],
   selectedPoints: PointId[],
-  currentTool: ToolMode = 'SELECT'
+  _currentTool: ToolMode = 'SELECT'
 ): ShortcutAction {
   const key = rawKey.toLowerCase();
 
-  // In active drawing/modify/pan tools, tool keys always switch tools immediately
-  if (currentTool !== 'SELECT' && TOOL_KEY_MAP[key]) {
-    return { kind: 'TOOL', tool: TOOL_KEY_MAP[key] };
-  }
-
-  // Context-sensitive geometric constraint shortcuts (priority when matching entities/points are selected)
-  if (key === 'c' && canApplyConstraint('COINCIDENT', doc, selectedEntities, selectedPoints)) {
-    return { kind: 'CONSTRAINT', constraint: 'COINCIDENT' };
-  }
-  if (key === 'p') {
-    if (canApplyConstraint('PARALLEL', doc, selectedEntities, selectedPoints)) {
-      return { kind: 'CONSTRAINT', constraint: 'PARALLEL' };
-    }
-    return { kind: 'HINT', ...DEDICATED_CONSTRAINT_HINTS.p };
-  }
-  if (key === 'v') {
-    if (canApplyConstraint('PERPENDICULAR', doc, selectedEntities, selectedPoints)) {
-      return { kind: 'CONSTRAINT', constraint: 'PERPENDICULAR' };
-    }
-    if (canApplyConstraint('VERTICAL', doc, selectedEntities, selectedPoints)) {
-      return { kind: 'CONSTRAINT', constraint: 'VERTICAL' };
-    }
-  }
-  if (key === 't') {
-    if (canApplyConstraint('TANGENT', doc, selectedEntities, selectedPoints)) {
-      return { kind: 'CONSTRAINT', constraint: 'TANGENT' };
-    }
-    return { kind: 'HINT', ...DEDICATED_CONSTRAINT_HINTS.t };
-  }
-  if (key === 'h' && canApplyConstraint('HORIZONTAL', doc, selectedEntities, selectedPoints)) {
-    return { kind: 'CONSTRAINT', constraint: 'HORIZONTAL' };
-  }
-  if (key === 'e') {
-    if (canApplyConstraint('EQUAL', doc, selectedEntities, selectedPoints)) {
-      return { kind: 'CONSTRAINT', constraint: 'EQUAL' };
-    }
-    return { kind: 'HINT', ...DEDICATED_CONSTRAINT_HINTS.e };
-  }
-  if (key === 'g') {
-    if (canApplyConstraint('COLLINEAR', doc, selectedEntities, selectedPoints)) {
-      return { kind: 'CONSTRAINT', constraint: 'COLLINEAR' };
-    }
-    return { kind: 'HINT', ...DEDICATED_CONSTRAINT_HINTS.g };
-  }
-  if (key === 'o') {
-    if (canApplyConstraint('CONCENTRIC', doc, selectedEntities, selectedPoints)) {
-      return { kind: 'CONSTRAINT', constraint: 'CONCENTRIC' };
-    }
-    return { kind: 'HINT', ...DEDICATED_CONSTRAINT_HINTS.o };
-  }
-  if (key === 'x') {
-    if (canApplyConstraint('FIXED', doc, selectedEntities, selectedPoints)) {
-      return { kind: 'CONSTRAINT', constraint: 'FIXED' };
-    }
-    return { kind: 'HINT', ...DEDICATED_CONSTRAINT_HINTS.x };
-  }
-
-  // Drafting / navigation tool fallback
+  // 1. Left ToolRail shortcut (always switches tool deterministically)
   const tool = TOOL_KEY_MAP[key];
   if (tool) {
     return { kind: 'TOOL', tool };
+  }
+
+  // 2. Top ConstraintRibbon shortcut (applies constraint if selection matches, else shows hint)
+  const constraint = CONSTRAINT_KEY_MAP[key];
+  if (constraint) {
+    if (canApplyConstraint(constraint, doc, selectedEntities, selectedPoints)) {
+      return { kind: 'CONSTRAINT', constraint };
+    }
+    const hint = CONSTRAINT_HINTS[key];
+    if (hint) {
+      return { kind: 'HINT', ...hint };
+    }
   }
 
   return { kind: 'NONE' };

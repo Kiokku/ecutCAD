@@ -1,6 +1,6 @@
 import { computeConstraintMarkers, ConstraintMarker, MarkerCategory } from './constraintMarkers';
 import { computeDocumentBounds } from './document';
-import { Vec2 } from './math';
+import { computeSegmentAngleGeometry, dist, dot, Vec2 } from './math';
 import {
   ArcEntity,
   CadConstraint,
@@ -487,21 +487,110 @@ export function exportDocumentToSVG(
         const e1 = doc.entities[c.entities[0]] as LineEntity | undefined;
         const e2 = doc.entities[c.entities[1]] as LineEntity | undefined;
         if (e1?.type === 'LINE' && e2?.type === 'LINE') {
-          const p1a = doc.points[e1.p1];
-          const p1b = doc.points[e1.p2];
-          const p2a = doc.points[e2.p1];
-          const p2b = doc.points[e2.p2];
-          if (p1a && p1b && p2a && p2b) {
-            const m1 = toSvg((p1a.x + p1b.x) / 2, (p1a.y + p1b.y) / 2);
-            const m2 = toSvg((p2a.x + p2b.x) / 2, (p2a.y + p2b.y) / 2);
+          const a1 = doc.points[e1.p1];
+          const a2 = doc.points[e1.p2];
+          const b1 = doc.points[e2.p1];
+          const b2 = doc.points[e2.p2];
+          if (a1 && a2 && b1 && b2) {
+            const geom = computeSegmentAngleGeometry(a1, a2, b1, b2, c.angleOrient);
+            const len1 = dist(a1, a2);
+            const len2 = dist(b1, b2);
+            const maxSegLen = Math.max(len1, len2, 1);
+            const v = geom.vertex;
+            const p1ProjA = v ? dot({ x: a1.x - v.x, y: a1.y - v.y }, geom.u1) : 0;
+            const p1ProjB = v ? dot({ x: a2.x - v.x, y: a2.y - v.y }, geom.u1) : 0;
+            const p2ProjA = v ? dot({ x: b1.x - v.x, y: b1.y - v.y }, geom.u2) : 0;
+            const p2ProjB = v ? dot({ x: b2.x - v.x, y: b2.y - v.y }, geom.u2) : 0;
+            const minP1 = Math.min(p1ProjA, p1ProjB);
+            const maxP1 = Math.max(p1ProjA, p1ProjB);
+            const minP2 = Math.min(p2ProjA, p2ProjB);
+            const maxP2 = Math.max(p2ProjA, p2ProjB);
+
             const label = `${c.value.toFixed(1)}°`;
             dimLines.push(
               `    <g id="dim-${escapeXml(c.id)}" data-constraint-id="${escapeXml(c.id)}" data-constraint-type="ANGLE" data-value="${escapeXml(label)}">`
             );
-            dimLines.push(
-              `      <title>${escapeXml(`${meta.label} ${label}`)}</title>`
-            );
-            dimLines.push(buildDimBox((m1.x + m2.x) / 2, (m1.y + m2.y) / 2, label));
+            dimLines.push(`      <title>${escapeXml(`${meta.label} ${label}`)}</title>`);
+
+            const canDrawArc =
+              v !== null &&
+              Math.abs(geom.delta) > 0.02 &&
+              Math.max(minP1, minP2) < maxSegLen * 4;
+
+            if (canDrawArc && v) {
+              const sv = toSvg(v.x, v.y);
+              let arcRWorld: number;
+              if (minP1 <= 1e-3 && minP2 <= 1e-3) {
+                const targetPx = Math.max(24, Math.min(54, Math.min(len1, len2) * scale * 0.36));
+                arcRWorld = targetPx / Math.max(scale, 1e-4);
+                const maxArm = Math.min(Math.max(maxP1, 0), Math.max(maxP2, 0));
+                if (maxArm > 1e-3) {
+                  arcRWorld = Math.min(arcRWorld, maxArm * 0.85);
+                }
+              } else {
+                const startDist = Math.max(0, Math.max(minP1, minP2));
+                arcRWorld = startDist + Math.min(len1, len2) * 0.28;
+              }
+              const arcRPx = Math.max(14, arcRWorld * scale);
+              const actualRWorld = arcRPx / Math.max(scale, 1e-4);
+
+              const sAng1 = -geom.ang1;
+              const sAng2 = -geom.ang2;
+              const anticlockwise = geom.delta > 0;
+              const sweepFlag = anticlockwise ? 0 : 1;
+              const stepSign = anticlockwise ? -1 : 1;
+
+              const arcPt1 = toSvg(
+                v.x + actualRWorld * Math.cos(geom.ang1),
+                v.y + actualRWorld * Math.sin(geom.ang1)
+              );
+              const arcPt2 = toSvg(
+                v.x + actualRWorld * Math.cos(geom.ang2),
+                v.y + actualRWorld * Math.sin(geom.ang2)
+              );
+
+              const emitExtIfNeeded = (
+                pA: Vec2,
+                pB: Vec2,
+                projA: number,
+                projB: number,
+                arcPt: Vec2
+              ) => {
+                const lo = Math.min(projA, projB);
+                const hi = Math.max(projA, projB);
+                if (actualRWorld < lo - 1e-3 || actualRWorld > hi + 1e-3) {
+                  const nearest =
+                    Math.abs(projA - actualRWorld) <= Math.abs(projB - actualRWorld) ? pA : pB;
+                  const sNear = toSvg(nearest.x, nearest.y);
+                  dimLines.push(
+                    `      <line x1="${fmt(sNear.x)}" y1="${fmt(sNear.y)}" x2="${fmt(arcPt.x)}" y2="${fmt(arcPt.y)}" stroke="${dimColor}" stroke-opacity="0.65" stroke-width="1" stroke-dasharray="3 3" />`
+                  );
+                }
+              };
+              emitExtIfNeeded(a1, a2, p1ProjA, p1ProjB, arcPt1);
+              emitExtIfNeeded(b1, b2, p2ProjA, p2ProjB, arcPt2);
+
+              dimLines.push(
+                `      <path d="M ${fmt(arcPt1.x)} ${fmt(arcPt1.y)} A ${fmt(arcRPx)} ${fmt(arcRPx)} 0 0 ${sweepFlag} ${fmt(arcPt2.x)} ${fmt(arcPt2.y)}" fill="none" stroke="${dimColor}" stroke-width="1" />`
+              );
+              dimLines.push(
+                `      ${buildArrowPolygon(arcPt1.x, arcPt1.y, sAng1 - stepSign * (Math.PI / 2), dimColor)}`
+              );
+              dimLines.push(
+                `      ${buildArrowPolygon(arcPt2.x, arcPt2.y, sAng2 + stepSign * (Math.PI / 2), dimColor)}`
+              );
+
+              const chordPx = 2 * arcRPx * Math.sin(Math.abs(geom.delta) / 2);
+              const labelRPx = chordPx >= 46 ? arcRPx : arcRPx + 18;
+              const labelX = sv.x + labelRPx * Math.cos(-geom.midAng);
+              const labelY = sv.y + labelRPx * Math.sin(-geom.midAng);
+              dimLines.push(buildDimBox(labelX, labelY, label));
+            } else {
+              const m1 = toSvg((a1.x + a2.x) / 2, (a1.y + a2.y) / 2);
+              const m2 = toSvg((b1.x + b2.x) / 2, (b1.y + b2.y) / 2);
+              dimLines.push(buildDimBox((m1.x + m2.x) / 2, (m1.y + m2.y) / 2, label));
+            }
+
             dimLines.push('    </g>');
             dimCount++;
           }

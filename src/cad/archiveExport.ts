@@ -1,4 +1,4 @@
-import { angleBetweenDeg, dist, pointToLineSignedDist } from './math';
+import { computeSegmentAngleGeometry, dist, pointToLineSignedDist } from './math';
 import {
   ArcEntity,
   CadConstraint,
@@ -206,10 +206,7 @@ function computeConstraintActualValue(
       const b1 = doc.points[l2.p1];
       const b2 = doc.points[l2.p2];
       if (a1 && a2 && b1 && b2) {
-        const deg = angleBetweenDeg(
-          { x: a2.x - a1.x, y: a2.y - a1.y },
-          { x: b2.x - b1.x, y: b2.y - b1.y }
-        );
+        const deg = computeSegmentAngleGeometry(a1, a2, b1, b2, c.angleOrient).angleDeg;
         return { actualNum: deg, unit: '°', display: `${formatNum(deg, 1)}°` };
       }
     }

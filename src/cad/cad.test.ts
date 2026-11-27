@@ -207,9 +207,29 @@ test('DXF roundtrip export/import and SVG import work accurately', () => {
   assert.ok(Math.abs(circle.radius - 20) < 1e-6);
 });
 
-import { resolveKeyboardShortcut } from './shortcuts';
+import {
+  CONSTRAINT_SHORTCUTS,
+  resolveKeyboardShortcut,
+  TOOL_SHORTCUTS,
+} from './shortcuts';
 
-test('Keyboard shortcuts trigger geometric constraints (C, P, V, T, H, E) and fallback to tools when unselected', () => {
+test('Tool and geometric constraint shortcuts are 100% disjoint with zero duplicate keys', () => {
+  const toolKeys = Object.values(TOOL_SHORTCUTS).map((k) => k.toUpperCase());
+  const constraintKeys = Object.values(CONSTRAINT_SHORTCUTS)
+    .filter((k): k is string => Boolean(k))
+    .map((k) => k.toUpperCase());
+
+  assert.equal(toolKeys.length, 10, 'Expected 10 left-rail tool shortcuts');
+  assert.equal(constraintKeys.length, 10, 'Expected 10 top-ribbon geometric constraint shortcuts');
+  assert.equal(new Set(toolKeys).size, toolKeys.length, 'Tool shortcuts must have zero duplicates');
+  assert.equal(
+    new Set(constraintKeys).size,
+    constraintKeys.length,
+    'Constraint shortcuts must have zero duplicates'
+  );
+  const overlap = toolKeys.filter((k) => constraintKeys.includes(k));
+  assert.deepEqual(overlap, [], 'Tool and constraint shortcuts must have zero overlap');
+
   const doc = createEmptyDocument('shortcut-test');
   const p1 = addPoint(doc, 0, 0);
   const p2 = addPoint(doc, 50, 0);
@@ -220,12 +240,15 @@ test('Keyboard shortcuts trigger geometric constraints (C, P, V, T, H, E) and fa
   const c1 = addCircle(doc, addPoint(doc, 80, 20), 15);
   const c2 = addCircle(doc, addPoint(doc, 120, 20), 15);
 
-  // C: COINCIDENT when 2 points selected, CIRCLE tool otherwise
-  assert.deepEqual(resolveKeyboardShortcut('c', doc, [], [p1, p3]), {
+  // J: COINCIDENT when 2 points selected, HINT otherwise (never conflicts with C = CIRCLE)
+  assert.deepEqual(resolveKeyboardShortcut('j', doc, [], [p1, p3]), {
     kind: 'CONSTRAINT',
     constraint: 'COINCIDENT',
   });
-  assert.deepEqual(resolveKeyboardShortcut('c', doc, [], []), {
+  assert.equal(resolveKeyboardShortcut('j', doc, [], []).kind, 'HINT');
+
+  // C: always switches to CIRCLE tool even when 2 points are selected
+  assert.deepEqual(resolveKeyboardShortcut('c', doc, [], [p1, p3]), {
     kind: 'TOOL',
     tool: 'CIRCLE',
   });
@@ -237,21 +260,28 @@ test('Keyboard shortcuts trigger geometric constraints (C, P, V, T, H, E) and fa
   });
   assert.equal(resolveKeyboardShortcut('p', doc, [l1.id], []).kind, 'HINT');
 
-  // V: PERPENDICULAR when 2 lines selected, VERTICAL when 1 line selected, SELECT tool otherwise
-  assert.deepEqual(resolveKeyboardShortcut('v', doc, [l1.id, l2.id], []), {
+  // N: PERPENDICULAR when 2 lines selected, HINT otherwise (separated from V = VERTICAL)
+  assert.deepEqual(resolveKeyboardShortcut('n', doc, [l1.id, l2.id], []), {
     kind: 'CONSTRAINT',
     constraint: 'PERPENDICULAR',
   });
+  assert.equal(resolveKeyboardShortcut('n', doc, [l1.id], []).kind, 'HINT');
+
+  // V: VERTICAL when 1 line selected, HINT otherwise (separated from S = SELECT)
   assert.deepEqual(resolveKeyboardShortcut('v', doc, [l1.id], []), {
     kind: 'CONSTRAINT',
     constraint: 'VERTICAL',
   });
-  assert.deepEqual(resolveKeyboardShortcut('v', doc, [], []), {
-    kind: 'TOOL',
-    tool: 'SELECT',
-  });
+  assert.equal(resolveKeyboardShortcut('v', doc, [], []).kind, 'HINT');
 
-  // T: TANGENT when line + circle or 2 circles selected
+  // H: HORIZONTAL when 1 line selected, HINT otherwise (separated from M = PAN)
+  assert.deepEqual(resolveKeyboardShortcut('h', doc, [l1.id], []), {
+    kind: 'CONSTRAINT',
+    constraint: 'HORIZONTAL',
+  });
+  assert.equal(resolveKeyboardShortcut('h', doc, [], []).kind, 'HINT');
+
+  // T: TANGENT, E: EQUAL, G: COLLINEAR, O: CONCENTRIC, X: FIXED
   assert.deepEqual(resolveKeyboardShortcut('t', doc, [l1.id, c1.id], []), {
     kind: 'CONSTRAINT',
     constraint: 'TANGENT',
@@ -260,18 +290,6 @@ test('Keyboard shortcuts trigger geometric constraints (C, P, V, T, H, E) and fa
     kind: 'CONSTRAINT',
     constraint: 'TANGENT',
   });
-
-  // H: HORIZONTAL when 1 line selected, PAN tool otherwise
-  assert.deepEqual(resolveKeyboardShortcut('h', doc, [l1.id], []), {
-    kind: 'CONSTRAINT',
-    constraint: 'HORIZONTAL',
-  });
-  assert.deepEqual(resolveKeyboardShortcut('h', doc, [], []), {
-    kind: 'TOOL',
-    tool: 'PAN',
-  });
-
-  // E: EQUAL, G: COLLINEAR, O: CONCENTRIC, X: FIXED
   assert.deepEqual(resolveKeyboardShortcut('e', doc, [c1.id, c2.id], []), {
     kind: 'CONSTRAINT',
     constraint: 'EQUAL',
@@ -456,19 +474,18 @@ test('Autosave localStorage round-trips CadDocument faithfully and rejects corru
   assert.equal(loadDocumentFromStorage(mockStorage), null);
 });
 
-test('Left-rail tool shortcuts (V/H/L/R/C/A/K/F/D) switch tools immediately from drawing modes even with an auto-selected entity', () => {
+test('Left-rail tool shortcuts (S/M/L/R/C/A/K/F/B/D) switch tools deterministically in every mode regardless of selection', () => {
   const doc = createEmptyDocument('tool-shortcut-test');
   const p1 = addPoint(doc, 0, 0);
   const p2 = addPoint(doc, 80, 0);
   const l1 = addLine(doc, p1, p2);
 
-  // Right after drawing a line in LINE mode, l1 is auto-selected:
-  // pressing V or H must switch to SELECT / PAN instead of applying VERTICAL / HORIZONTAL!
-  assert.deepEqual(resolveKeyboardShortcut('v', doc, [l1.id], [], 'LINE'), {
+  // Tool keys never collide with constraint keys, so switching works in both LINE and SELECT modes
+  assert.deepEqual(resolveKeyboardShortcut('s', doc, [l1.id], [], 'LINE'), {
     kind: 'TOOL',
     tool: 'SELECT',
   });
-  assert.deepEqual(resolveKeyboardShortcut('h', doc, [l1.id], [], 'LINE'), {
+  assert.deepEqual(resolveKeyboardShortcut('m', doc, [l1.id], [], 'LINE'), {
     kind: 'TOOL',
     tool: 'PAN',
   });
@@ -476,7 +493,7 @@ test('Left-rail tool shortcuts (V/H/L/R/C/A/K/F/D) switch tools immediately from
     kind: 'TOOL',
     tool: 'RECTANGLE',
   });
-  assert.deepEqual(resolveKeyboardShortcut('c', doc, [l1.id], [p1, p2], 'LINE'), {
+  assert.deepEqual(resolveKeyboardShortcut('c', doc, [l1.id], [p1, p2], 'SELECT'), {
     kind: 'TOOL',
     tool: 'CIRCLE',
   });
@@ -491,6 +508,10 @@ test('Left-rail tool shortcuts (V/H/L/R/C/A/K/F/D) switch tools immediately from
   assert.deepEqual(resolveKeyboardShortcut('f', doc, [l1.id], [], 'LINE'), {
     kind: 'TOOL',
     tool: 'FILLET',
+  });
+  assert.deepEqual(resolveKeyboardShortcut('b', doc, [l1.id], [], 'SELECT'), {
+    kind: 'TOOL',
+    tool: 'BOOLEAN',
   });
   assert.deepEqual(resolveKeyboardShortcut('d', doc, [l1.id], [], 'LINE'), {
     kind: 'TOOL',
@@ -1108,6 +1129,183 @@ test('Lossless .ecut.json project file round-trips all geometry and parametric c
   const bad = importDrawingFile('broken.ecut.json', '{"hello":"world"}');
   assert.equal(bad.ok, false);
 });
+
+import { computeSegmentAngleGeometry } from './math';
+
+test('ANGLE constraint measures physical segment-to-segment angle (150° obtuse corner, invariant to line direction) and drives cleanly across 90°', () => {
+  // Continuous polyline forming a 150° obtuse corner at P2(100, 0):
+  // L1: (0,0) -> (100,0)  [raw vector = (+100, 0)]
+  // L2: (100,0) -> (100 + 50*cos(30°), 50*sin(30°))  [raw vector = (+43.3, +25)]
+  // Raw directed angleBetweenDeg would wrongly return 30°; physical segment angle MUST be 150°!
+  const a1 = { x: 0, y: 0 };
+  const a2 = { x: 100, y: 0 };
+  const b1 = { x: 100, y: 0 };
+  const b2 = {
+    x: 100 + 50 * Math.cos((30 * Math.PI) / 180),
+    y: 50 * Math.sin((30 * Math.PI) / 180),
+  };
+
+  // 1. Endpoint-direction invariance for all 4 endpoint orderings
+  const g1 = computeSegmentAngleGeometry(a1, a2, b1, b2);
+  const g2 = computeSegmentAngleGeometry(a2, a1, b1, b2);
+  const g3 = computeSegmentAngleGeometry(a1, a2, b2, b1);
+  const g4 = computeSegmentAngleGeometry(a2, a1, b2, b1);
+  assert.ok(Math.abs(g1.angleDeg - 150) < 1e-6, `Expected 150°, got ${g1.angleDeg}`);
+  assert.ok(Math.abs(g2.angleDeg - 150) < 1e-6, `Expected 150° (L1 reversed), got ${g2.angleDeg}`);
+  assert.ok(Math.abs(g3.angleDeg - 150) < 1e-6, `Expected 150° (L2 reversed), got ${g3.angleDeg}`);
+  assert.ok(Math.abs(g4.angleDeg - 150) < 1e-6, `Expected 150° (both reversed), got ${g4.angleDeg}`);
+
+  // 2. Acute 30° folded-back polyline corner must return 30° regardless of direction
+  const b2Acute = {
+    x: 100 - 50 * Math.cos((30 * Math.PI) / 180),
+    y: 50 * Math.sin((30 * Math.PI) / 180),
+  };
+  const gAcute1 = computeSegmentAngleGeometry(a1, a2, b1, b2Acute);
+  const gAcute2 = computeSegmentAngleGeometry(a1, a2, b2Acute, b1);
+  assert.ok(Math.abs(gAcute1.angleDeg - 30) < 1e-6, `Expected 30°, got ${gAcute1.angleDeg}`);
+  assert.ok(Math.abs(gAcute2.angleDeg - 30) < 1e-6, `Expected 30° (reversed), got ${gAcute2.angleDeg}`);
+
+  // 3. Disjoint chamfered obtuse corner (~135°)
+  const gChamfer = computeSegmentAngleGeometry(
+    { x: 0, y: 0 },
+    { x: 80, y: 0 },
+    { x: 110, y: 10 },
+    { x: 150, y: 50 }
+  );
+  assert.ok(Math.abs(gChamfer.angleDeg - 135) < 1e-6, `Expected 135°, got ${gChamfer.angleDeg}`);
+
+  // 4. Full document + solver + smart recommendations + archive + SVG export round-trip
+  const doc = createEmptyDocument('obtuse-angle-test');
+  const p1 = addPoint(doc, a1.x, a1.y, true);
+  const p2 = addPoint(doc, a2.x, a2.y, true);
+  const p3 = addPoint(doc, b2.x, b2.y);
+  const l1 = addLine(doc, p1, p2);
+  const l2 = addLine(doc, p2, p3);
+  addConstraintRecord(doc, 'FIXED', [], { points: [p1], fixedPos: a1 });
+  addConstraintRecord(doc, 'FIXED', [], { points: [p2], fixedPos: a2 });
+  addConstraintRecord(doc, 'DISTANCE', [l2.id], { value: 50 });
+
+  // Smart recommendation should propose 150.0° (NOT 30.0°)
+  const recs = computeSmartRecommendations(doc, [l1.id, l2.id]);
+  assert.ok(recs, 'Expected smart recommendation result');
+  const angleRec = recs!.recommendations.find((item) => item.type === 'ANGLE');
+  assert.ok(angleRec, 'Expected ANGLE smart recommendation');
+  assert.ok(
+    Math.abs((angleRec!.candidate.value ?? 0) - 150) < 0.1,
+    `Smart recommendation should propose 150°, got ${angleRec!.candidate.value}`
+  );
+
+  // Adding ANGLE = 150° must keep P3 right where it is (no flipping to 30°!)
+  const addRes = tryAddConstraint(doc, {
+    type: 'ANGLE',
+    entities: [l1.id, l2.id],
+    value: 150,
+    angleOrient: g1.orient,
+  });
+  assert.equal(addRes.check.allowed, true);
+  assert.ok(addRes.addedConstraint);
+  const solvedP3 = addRes.doc.points[p3];
+  assert.ok(
+    Math.hypot(solvedP3.x - b2.x, solvedP3.y - b2.y) < 1e-3,
+    `Adding 150° constraint should not flip L2: got (${solvedP3.x.toFixed(2)}, ${solvedP3.y.toFixed(2)})`
+  );
+
+  // Archive actual value and SVG export must both show 150.0° and render an arc <path>
+  const archive = buildEngineeringArchiveReport(addRes.doc, solveDocument(addRes.doc));
+  const angRow = archive.constraints.find((row) => row.type === 'ANGLE');
+  assert.ok(angRow && angRow.actualValue.includes('150.0°'), `Expected 150.0°, got ${angRow?.actualValue}`);
+  const svgRes = exportDocumentToSVG(addRes.doc, solveDocument(addRes.doc));
+  assert.ok(svgRes.svg.includes('data-constraint-type="ANGLE"'));
+  assert.ok(svgRes.svg.includes('150.0°'));
+  assert.ok(svgRes.svg.includes('<path d="M '), 'SVG export should render angular dimension arc path');
+
+  // 5. Editing the angle dimension from 150° -> 120° -> 60° drives the physical corner smoothly
+  const edit120 = validateDimensionValueChange(addRes.doc, addRes.addedConstraint!.id, 120);
+  assert.equal(edit120.ok, true, edit120.error);
+  const after120 = computeSegmentAngleGeometry(
+    edit120.solvedDoc!.points[p1],
+    edit120.solvedDoc!.points[p2],
+    edit120.solvedDoc!.points[p2],
+    edit120.solvedDoc!.points[p3]
+  );
+  assert.ok(Math.abs(after120.angleDeg - 120) < 0.2, `Expected 120°, got ${after120.angleDeg}`);
+
+  const edit60 = validateDimensionValueChange(edit120.solvedDoc!, addRes.addedConstraint!.id, 60);
+  assert.equal(edit60.ok, true, edit60.error);
+  const after60 = computeSegmentAngleGeometry(
+    edit60.solvedDoc!.points[p1],
+    edit60.solvedDoc!.points[p2],
+    edit60.solvedDoc!.points[p2],
+    edit60.solvedDoc!.points[p3]
+  );
+  assert.ok(Math.abs(after60.angleDeg - 60) < 0.2, `Expected 60°, got ${after60.angleDeg}`);
+});
+
+test('Over-constraint interception blocks HORIZONTAL+VERTICAL on a single line, self-COINCIDENT, and transitive zero-length collapses', () => {
+  // 1. Direct contradiction: single line with HORIZONTAL -> adding VERTICAL must be intercepted (NOT collapse to a point!)
+  const doc1 = createEmptyDocument('hv-contradiction');
+  const p1 = addPoint(doc1, 0, 0);
+  const p2 = addPoint(doc1, 80, 10);
+  const l1 = addLine(doc1, p1, p2);
+
+  const addH = tryAddConstraint(doc1, { type: 'HORIZONTAL', entities: [l1.id] });
+  assert.equal(addH.check.allowed, true);
+  const addV = tryAddConstraint(addH.doc, { type: 'VERTICAL', entities: [l1.id] });
+  assert.equal(addV.check.allowed, false);
+  assert.equal(addV.check.kind, 'CONTRADICTORY');
+  assert.ok(addV.check.reason?.includes('不能同时施加「水平」与「竖直」'));
+  // Line length must remain intact (not collapsed to 0)
+  const lenAfterBlock = Math.hypot(
+    addV.doc.points[p2].x - addV.doc.points[p1].x,
+    addV.doc.points[p2].y - addV.doc.points[p1].y
+  );
+  assert.ok(lenAfterBlock > 70, `Expected line length preserved (>70), got ${lenAfterBlock}`);
+
+  // Reverse order: VERTICAL -> HORIZONTAL must also be intercepted
+  const docRev = createEmptyDocument('vh-contradiction');
+  const rp1 = addPoint(docRev, 0, 0);
+  const rp2 = addPoint(docRev, 10, 80);
+  const rl1 = addLine(docRev, rp1, rp2);
+  const addVFirst = tryAddConstraint(docRev, { type: 'VERTICAL', entities: [rl1.id] });
+  assert.equal(addVFirst.check.allowed, true);
+  const addHSecond = tryAddConstraint(addVFirst.doc, { type: 'HORIZONTAL', entities: [rl1.id] });
+  assert.equal(addHSecond.check.allowed, false);
+  assert.equal(addHSecond.check.kind, 'CONTRADICTORY');
+
+  // 2. Direct self-collapse: COINCIDENT on the two endpoints of the same line
+  const selfCoinc = tryAddConstraint(doc1, {
+    type: 'COINCIDENT',
+    entities: [],
+    points: [p1, p2],
+  });
+  assert.equal(selfCoinc.check.allowed, false);
+  assert.equal(selfCoinc.check.kind, 'CONTRADICTORY');
+
+  // 3. Transitive zero-length collapse: L1 is HORIZONTAL, L2 is VERTICAL -> PARALLEL(L1, L2) is contradictory!
+  const doc2 = createEmptyDocument('transitive-collapse');
+  const a1 = addPoint(doc2, 0, 0);
+  const a2 = addPoint(doc2, 60, 0);
+  const b1 = addPoint(doc2, 100, 0);
+  const b2 = addPoint(doc2, 100, 60);
+  const la = addLine(doc2, a1, a2);
+  const lb = addLine(doc2, b1, b2);
+  addConstraintRecord(doc2, 'HORIZONTAL', [la.id]);
+  addConstraintRecord(doc2, 'VERTICAL', [lb.id]);
+
+  const addPar = tryAddConstraint(doc2, { type: 'PARALLEL', entities: [la.id, lb.id] });
+  assert.equal(addPar.check.allowed, false);
+  assert.equal(addPar.check.kind, 'CONTRADICTORY');
+
+  // 4. Smart recommendations on a HORIZONTAL line must NOT suggest VERTICAL
+  const singleLineRecs = computeSmartRecommendations(addH.doc, [l1.id]);
+  assert.equal(
+    singleLineRecs?.recommendations.some((r) => r.type === 'VERTICAL') ?? false,
+    false,
+    'Smart recommendations must not suggest VERTICAL on a HORIZONTAL line'
+  );
+});
+
+
 
 
 

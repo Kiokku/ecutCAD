@@ -1,33 +1,35 @@
 import React, { useEffect } from 'react';
 import { BookOpen, Keyboard, MousePointerClick, Sparkles, X } from 'lucide-react';
+import { CONSTRAINT_SHORTCUTS, TOOL_SHORTCUTS } from '../cad/shortcuts';
 
 interface GuideModalProps {
   onClose: () => void;
 }
 
 const TOOL_SHORTCUT_LIST = [
-  { key: 'V', name: '选择 / 拖拽', desc: '选中图元、端点或拖拽欠约束图形' },
-  { key: 'H', name: '平移视图', desc: '拖动画布视野（也支持鼠标中键）' },
-  { key: 'L', name: '直线', desc: '连续绘制直线，右键或 Esc 结束' },
-  { key: 'R', name: '矩形', desc: '两点绘制带水平/竖直约束的矩形' },
-  { key: 'C', name: '圆', desc: '先定圆心、再定半径绘制圆' },
-  { key: 'A', name: '圆弧', desc: '依次点击圆心、起点与终点' },
-  { key: 'K', name: '倒角', desc: '依次点击两条相交直线生成斜倒角' },
-  { key: 'F', name: '倒圆角', desc: '依次点击两条相交直线生成相切圆弧' },
-  { key: 'B', name: '布尔运算', desc: '选择两个封闭轮廓执行并集、交集或差集组合' },
-  { key: 'D', name: '智能尺寸', desc: '点击直线或圆/弧直接标注驱动尺寸' },
+  { key: TOOL_SHORTCUTS.SELECT, name: '选择 / 拖拽', desc: '选中图元、端点或拖拽欠约束图形' },
+  { key: TOOL_SHORTCUTS.PAN, name: '平移视图', desc: '拖动画布视野（也支持鼠标中键）' },
+  { key: TOOL_SHORTCUTS.LINE, name: '直线', desc: '连续绘制直线，右键或 Esc 结束' },
+  { key: TOOL_SHORTCUTS.RECTANGLE, name: '矩形', desc: '两点绘制带水平/竖直约束的矩形' },
+  { key: TOOL_SHORTCUTS.CIRCLE, name: '圆', desc: '先定圆心、再定半径绘制圆' },
+  { key: TOOL_SHORTCUTS.ARC, name: '圆弧', desc: '依次点击圆心、起点与终点' },
+  { key: TOOL_SHORTCUTS.CHAMFER, name: '倒角', desc: '依次点击两条相交直线生成斜倒角' },
+  { key: TOOL_SHORTCUTS.FILLET, name: '倒圆角', desc: '依次点击两条相交直线生成相切圆弧' },
+  { key: TOOL_SHORTCUTS.BOOLEAN, name: '布尔运算', desc: '选择两个封闭轮廓执行并集、交集或差集组合' },
+  { key: TOOL_SHORTCUTS.DIMENSION, name: '智能尺寸', desc: '点击直线或圆/弧直接标注驱动尺寸' },
 ];
 
 const CONSTRAINT_SHORTCUT_LIST = [
-  { key: 'P', name: '平行 //', target: 'Shift 选中 2 条直线' },
-  { key: 'V', name: '垂直 ⊥ / 竖直 V', target: '选中 2 条直线（垂直）或 1 条直线（竖直）' },
-  { key: 'H', name: '水平 H', target: '选中 1 条直线' },
-  { key: 'C', name: '重合 •', target: 'Shift 选中 2 个端点' },
-  { key: 'T', name: '相切 T', target: 'Shift 选中直线+圆/弧，或 2 个圆/弧' },
-  { key: 'E', name: '相等 =', target: 'Shift 选中 2 条直线或 2 个圆/弧' },
-  { key: 'G', name: '共线 ≡', target: 'Shift 选中 2 条直线' },
-  { key: 'O', name: '同心 ◎', target: 'Shift 选中 2 个圆/弧' },
-  { key: 'X', name: '固定 ⚓', target: '选中 1 个端点或图元锁定坐标' },
+  { key: CONSTRAINT_SHORTCUTS.HORIZONTAL!, name: '水平 H', target: '选中 1 条直线' },
+  { key: CONSTRAINT_SHORTCUTS.VERTICAL!, name: '竖直 V', target: '选中 1 条直线' },
+  { key: CONSTRAINT_SHORTCUTS.PARALLEL!, name: '平行 //', target: 'Shift 选中 2 条直线' },
+  { key: CONSTRAINT_SHORTCUTS.PERPENDICULAR!, name: '垂直 ⊥', target: 'Shift 选中 2 条直线' },
+  { key: CONSTRAINT_SHORTCUTS.COLLINEAR!, name: '共线 ≡', target: 'Shift 选中 2 条直线' },
+  { key: CONSTRAINT_SHORTCUTS.CONCENTRIC!, name: '同心 ◎', target: 'Shift 选中 2 个圆/弧' },
+  { key: CONSTRAINT_SHORTCUTS.TANGENT!, name: '相切 T', target: 'Shift 选中直线+圆/弧，或 2 个圆/弧' },
+  { key: CONSTRAINT_SHORTCUTS.EQUAL!, name: '相等 =', target: 'Shift 选中 2 条直线或 2 个圆/弧' },
+  { key: CONSTRAINT_SHORTCUTS.COINCIDENT!, name: '重合 •', target: 'Shift 选中 2 个端点' },
+  { key: CONSTRAINT_SHORTCUTS.FIXED!, name: '固定 ⚓', target: '选中 1 个端点或图元锁定坐标' },
 ];
 
 const Kbd: React.FC<{ children: React.ReactNode }> = ({ children }) => (
@@ -98,9 +100,11 @@ export const GuideModal: React.FC<GuideModalProps> = ({ onClose }) => {
                   1. Shift 多选与施加关系约束
                 </div>
                 <p className="leading-relaxed text-slate-600">
-                  先切换至「选择」模式（按 <Kbd>V</Kbd>），点击第一个图元后，
+                  先切换至「选择」模式（按 <Kbd>{TOOL_SHORTCUTS.SELECT}</Kbd>），点击第一个图元后，
                   <strong className="text-slate-900">按住 <Kbd>Shift</Kbd> 点击</strong>
-                  第二个图元即可同时多选（如两条直线），再点击顶部约束栏或按 <Kbd>P</Kbd>（平行）、<Kbd>V</Kbd>（垂直）立即生效。也可在右侧「特征树」中按住 Shift 多选。
+                  第二个图元即可同时多选（如两条直线），再点击顶部约束栏或按{' '}
+                  <Kbd>{CONSTRAINT_SHORTCUTS.PARALLEL}</Kbd>（平行）、
+                  <Kbd>{CONSTRAINT_SHORTCUTS.PERPENDICULAR}</Kbd>（垂直）立即生效。也可在右侧「特征树」中按住 Shift 多选。
                 </p>
               </div>
 
@@ -109,7 +113,7 @@ export const GuideModal: React.FC<GuideModalProps> = ({ onClose }) => {
                   2. 连续画线与结束绘制
                 </div>
                 <p className="leading-relaxed text-slate-600">
-                  按 <Kbd>L</Kbd> 画直线时默认自动首尾相连；闭合到已有端点会自动结束，如需手动断开连续画线，请点击
+                  按 <Kbd>{TOOL_SHORTCUTS.LINE}</Kbd> 画直线时默认自动首尾相连；闭合到已有端点会自动结束，如需手动断开连续画线，请点击
                   <strong className="text-slate-900">鼠标右键</strong>或按 <Kbd>Esc</Kbd>。再次按 <Kbd>Esc</Kbd> 可快速切回「选择」模式。
                 </p>
               </div>
@@ -125,10 +129,11 @@ export const GuideModal: React.FC<GuideModalProps> = ({ onClose }) => {
 
               <div className="p-3 rounded-md bg-slate-50 border border-slate-200/80">
                 <div className="font-semibold text-slate-900 mb-1">
-                  4. 画布缩放、平移与编辑撤销
+                  4. 画布缩放、平移与编辑保存
                 </div>
                 <p className="leading-relaxed text-slate-600">
-                  滚轮以光标为中心缩放；按住<strong className="text-slate-900">鼠标中键</strong>或按 <Kbd>H</Kbd> 拖动画布。支持 <Kbd>Ctrl</Kbd>+<Kbd>Z</Kbd> 撤销、<Kbd>Ctrl</Kbd>+<Kbd>Y</Kbd> 重做与 <Kbd>Delete</Kbd> 删除所选图元。
+                  滚轮以光标为中心缩放；按住<strong className="text-slate-900">鼠标中键</strong>或按{' '}
+                  <Kbd>{TOOL_SHORTCUTS.PAN}</Kbd> 拖动画布。支持 <Kbd>Ctrl</Kbd>+<Kbd>S</Kbd> 保存、<Kbd>Ctrl</Kbd>+<Kbd>Z</Kbd> 撤销、<Kbd>Ctrl</Kbd>+<Kbd>Y</Kbd> 重做与 <Kbd>Delete</Kbd> 删除所选图元。
                 </p>
               </div>
             </div>
@@ -163,10 +168,10 @@ export const GuideModal: React.FC<GuideModalProps> = ({ onClose }) => {
             <div className="flex items-baseline justify-between gap-2 mb-2.5">
               <h3 className="flex items-center gap-1.5 text-[13px] font-semibold text-slate-900">
                 <Keyboard className="w-4 h-4 text-emerald-600" />
-                三、常用几何约束快捷键（选择模式下生效）
+                三、顶部几何约束快捷键（独立键位，无冲突）
               </h3>
               <span className="text-[11px] text-slate-500">
-                绘图模式下按 V / H / C 优先切换工具；选择并选中匹配图元后自动触发约束
+                全部 10 项约束快捷键与左侧工具栏完全独立，选中匹配图元后按键即刻生效
               </span>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">

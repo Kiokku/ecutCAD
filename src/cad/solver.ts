@@ -14,6 +14,7 @@
 
 import {
   computeRowSpaceBasis,
+  computeSegmentAngleGeometry,
   findMinimalSpanningSubset,
   orthogonalResidualNorm,
   solveLinearSystem,
@@ -470,6 +471,15 @@ function compileConstraintEquations(
       const l1 = getLine(0);
       const l2 = getLine(1);
       if (!l1 || !l2) break;
+      const p1a = doc.points[l1.p1];
+      const p1b = doc.points[l1.p2];
+      const p2a = doc.points[l2.p1];
+      const p2b = doc.points[l2.p2];
+      const [s1, s2] =
+        c.angleOrient ??
+        (p1a && p1b && p2a && p2b
+          ? computeSegmentAngleGeometry(p1a, p1b, p2a, p2b).orient
+          : [1, 1]);
       const targetRad = ((c.value ?? 90) * Math.PI) / 180;
       const targetCos = Math.cos(targetRad);
       push((q) => {
@@ -477,10 +487,10 @@ function compileConstraintEquations(
         const a2 = getPt(q, pm, l1.p2);
         const b1 = getPt(q, pm, l2.p1);
         const b2 = getPt(q, pm, l2.p2);
-        const dx1 = a2.x - a1.x;
-        const dy1 = a2.y - a1.y;
-        const dx2 = b2.x - b1.x;
-        const dy2 = b2.y - b1.y;
+        const dx1 = s1 * (a2.x - a1.x);
+        const dy1 = s1 * (a2.y - a1.y);
+        const dx2 = s2 * (b2.x - b1.x);
+        const dy2 = s2 * (b2.y - b1.y);
         const len1 = Math.max(1e-4, Math.hypot(dx1, dy1));
         const len2 = Math.max(1e-4, Math.hypot(dx2, dy2));
         const curCos = (dx1 * dx2 + dy1 * dy2) / (len1 * len2);
@@ -831,6 +841,49 @@ export function describeConstraintShort(c: CadConstraint): string {
 }
 
 /**
+ * Detect any non-degenerate entity (LINE / ARC) that collapsed to a zero-length point
+ * during a trial solve (e.g., when contradictory orientation constraints such as
+ * HORIZONTAL + VERTICAL are algebraically satisfied only at P1 == P2).
+ */
+function findDegeneratedEntities(
+  beforeDoc: CadDocument,
+  afterPoints: Record<PointId, CadPoint>,
+  afterEntities: Record<EntityId, CadEntity>
+): EntityId[] {
+  const collapsed: EntityId[] = [];
+  for (const e of Object.values(beforeDoc.entities)) {
+    if (e.type === 'LINE') {
+      const a1 = beforeDoc.points[e.p1];
+      const a2 = beforeDoc.points[e.p2];
+      const b1 = afterPoints[e.p1];
+      const b2 = afterPoints[e.p2];
+      if (!a1 || !a2 || !b1 || !b2) continue;
+      const lenBefore = Math.hypot(a2.x - a1.x, a2.y - a1.y);
+      const lenAfter = Math.hypot(b2.x - b1.x, b2.y - b1.y);
+      if (lenBefore >= 0.5 && (lenAfter < 0.25 || lenAfter < lenBefore * 0.01)) {
+        collapsed.push(e.id);
+      }
+    } else if (e.type === 'ARC') {
+      const a1 = beforeDoc.points[e.p1];
+      const a2 = beforeDoc.points[e.p2];
+      const b1 = afterPoints[e.p1];
+      const b2 = afterPoints[e.p2];
+      const afterEnt = afterEntities[e.id];
+      if (!a1 || !a2 || !b1 || !b2 || afterEnt?.type !== 'ARC') continue;
+      const chordBefore = Math.hypot(a2.x - a1.x, a2.y - a1.y);
+      const chordAfter = Math.hypot(b2.x - b1.x, b2.y - b1.y);
+      if (
+        (e.radius >= 0.5 && afterEnt.radius < 0.25) ||
+        (chordBefore >= 0.5 && chordAfter < 0.1)
+      ) {
+        collapsed.push(e.id);
+      }
+    }
+  }
+  return collapsed;
+}
+
+/**
  * Over-Constraint & Redundancy Interception Gate (核心过约束拦截器)
  *
  * Evaluates a candidate constraint BEFORE adding it to the document:
@@ -885,6 +938,42 @@ export function checkCandidateConstraint(
         conflictingConstraintIds: [existing.id],
         involvedEntityIds: Array.from(new Set([...involvedEntities, ...existing.entities])),
       };
+    }
+
+    // Direct geometric mutual exclusion: a single line cannot be both HORIZONTAL and VERTICAL
+    if (
+      sameEnts &&
+      candidate.entities.length === 1 &&
+      ((candidate.type === 'HORIZONTAL' && existing.type === 'VERTICAL') ||
+        (candidate.type === 'VERTICAL' && existing.type === 'HORIZONTAL'))
+    ) {
+      const lineId = candidate.entities[0];
+      return {
+        allowed: false,
+        kind: 'CONTRADICTORY',
+        reason: `已拦截矛盾过约束：直线 ${lineId} 不能同时施加「水平」与「竖直」约束（否则线段将退化为零长度点），与已有约束 [${describeConstraintShort(existing)}] 冲突。`,
+        conflictingConstraintIds: [existing.id],
+        involvedEntityIds: [lineId],
+      };
+    }
+  }
+
+  // Prevent collapsing a single line's two endpoints onto each other via COINCIDENT
+  if (candidate.type === 'COINCIDENT' && candidate.points && candidate.points.length >= 2) {
+    const [cp1, cp2] = candidate.points;
+    for (const ent of Object.values(doc.entities)) {
+      if (
+        ent.type === 'LINE' &&
+        ((ent.p1 === cp1 && ent.p2 === cp2) || (ent.p1 === cp2 && ent.p2 === cp1))
+      ) {
+        return {
+          allowed: false,
+          kind: 'CONTRADICTORY',
+          reason: `已拦截矛盾过约束：不能将直线 ${ent.id} 的两个端点设为重合，否则该直线将退化为零长度点。`,
+          conflictingConstraintIds: [],
+          involvedEntityIds: [ent.id],
+        };
+      }
     }
   }
 
@@ -989,6 +1078,28 @@ export function checkCandidateConstraint(
     };
   }
 
+  // 4b. Non-degeneracy check: reject constraints whose only "solution" collapses a line/arc to a point!
+  const degeneratedIds = findDegeneratedEntities(solvedDoc, trialSolve.points, trialSolve.entities);
+  if (degeneratedIds.length > 0) {
+    const conflictEntitySet = new Set<EntityId>([...involvedEntities, ...degeneratedIds]);
+    const relatedIds = Object.values(doc.constraints)
+      .filter((c) => c.entities.some((e) => conflictEntitySet.has(e)))
+      .map((c) => c.id);
+    const relatedLabels = relatedIds
+      .slice(0, 4)
+      .map((cid) => describeConstraintShort(doc.constraints[cid]));
+    return {
+      allowed: false,
+      kind: 'CONTRADICTORY',
+      reason:
+        relatedLabels.length > 0
+          ? `已拦截矛盾过约束：添加「${CONSTRAINT_META[candidate.type].label}」会导致图元 [${degeneratedIds.join('、')}] 退化为零长度点，与已有约束 [${relatedLabels.join('、')}] 存在几何矛盾。`
+          : `已拦截矛盾过约束：添加「${CONSTRAINT_META[candidate.type].label}」会导致图元 [${degeneratedIds.join('、')}] 退化为零长度点。`,
+      conflictingConstraintIds: relatedIds,
+      involvedEntityIds: Array.from(conflictEntitySet),
+    };
+  }
+
   // Check rank at the newly solved configuration (catches nonlinearly redundant constraints that became collinear/parallel after solving!)
   const solvedTrialDoc: CadDocument = {
     ...solvedDoc,
@@ -1056,19 +1167,48 @@ export function validateDimensionValueChange(
     return { ok: false, error: '角度约束必须在 0.5° 至 179.5° 之间。' };
   }
 
+  let frozenAngleOrient = existing.angleOrient;
+  if (existing.type === 'ANGLE' && !frozenAngleOrient && existing.entities.length >= 2) {
+    const l1 = doc.entities[existing.entities[0]];
+    const l2 = doc.entities[existing.entities[1]];
+    if (l1?.type === 'LINE' && l2?.type === 'LINE') {
+      const a1 = doc.points[l1.p1];
+      const a2 = doc.points[l1.p2];
+      const b1 = doc.points[l2.p1];
+      const b2 = doc.points[l2.p2];
+      if (a1 && a2 && b1 && b2) {
+        frozenAngleOrient = computeSegmentAngleGeometry(a1, a2, b1, b2).orient;
+      }
+    }
+  }
+
   const nextDoc: CadDocument = {
     ...doc,
     constraints: {
       ...doc.constraints,
-      [constraintId]: { ...existing, value: newValue },
+      [constraintId]: {
+        ...existing,
+        value: newValue,
+        ...(frozenAngleOrient ? { angleOrient: frozenAngleOrient } : {}),
+      },
     },
   };
 
   const res = solveDocument(nextDoc, { maxIterations: 80, tolerance: 1e-4 });
   if (!res.converged || res.maxResidual > 0.15) {
+    const unit = existing.type === 'ANGLE' ? '°' : 'mm';
     return {
       ok: false,
-      error: `尺寸 ${newValue} 无法在当前几何约束下求解（残差 ${res.maxResidual.toFixed(2)}mm），请检查相邻约束。`,
+      error: `尺寸 ${newValue}${unit} 无法在当前几何约束下求解（残差 ${res.maxResidual.toFixed(2)}），请检查相邻约束。`,
+    };
+  }
+
+  const degeneratedIds = findDegeneratedEntities(doc, res.points, res.entities);
+  if (degeneratedIds.length > 0) {
+    const unit = existing.type === 'ANGLE' ? '°' : 'mm';
+    return {
+      ok: false,
+      error: `尺寸 ${newValue}${unit} 会导致图元 [${degeneratedIds.join('、')}] 退化为零长度点，已拒绝修改。`,
     };
   }
 

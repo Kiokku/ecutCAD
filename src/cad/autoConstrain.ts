@@ -11,7 +11,7 @@
  */
 
 import { cloneDocument } from './document';
-import { angleBetweenDeg, dist, pointToLineSignedDist } from './math';
+import { angleBetweenDeg, computeSegmentAngleGeometry, dist, pointToLineSignedDist } from './math';
 import { tryAddConstraint } from './operations';
 import { solveDocument } from './solver';
 import {
@@ -426,21 +426,20 @@ export function runAutoConstrain(
         const shares =
           l1.p1 === l2.p1 || l1.p1 === l2.p2 || l1.p2 === l2.p1 || l1.p2 === l2.p2;
         if (!shares) continue;
-        const v1 = {
-          x: doc.points[l1.p2].x - doc.points[l1.p1].x,
-          y: doc.points[l1.p2].y - doc.points[l1.p1].y,
-        };
-        const v2 = {
-          x: doc.points[l2.p2].x - doc.points[l2.p1].x,
-          y: doc.points[l2.p2].y - doc.points[l2.p1].y,
-        };
-        const ang = angleBetweenDeg(v1, v2);
+        const a1 = doc.points[l1.p1];
+        const a2 = doc.points[l1.p2];
+        const b1 = doc.points[l2.p1];
+        const b2 = doc.points[l2.p2];
+        if (!a1 || !a2 || !b1 || !b2) continue;
+        const geom = computeSegmentAngleGeometry(a1, a2, b1, b2);
+        const ang = geom.angleDeg;
         if (ang > 5 && ang < 175 && Math.abs(ang - 90) > 3) {
           attempt(
             {
               type: 'ANGLE',
               entities: [l1.id, l2.id],
               value: Math.round(ang),
+              angleOrient: geom.orient,
             },
             true
           );

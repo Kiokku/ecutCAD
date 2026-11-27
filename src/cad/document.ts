@@ -44,6 +44,7 @@ export function cloneDocument(doc: CadDocument): CadDocument {
       ...c,
       entities: [...c.entities],
       points: c.points ? [...c.points] : undefined,
+      angleOrient: c.angleOrient ? [c.angleOrient[0], c.angleOrient[1]] : undefined,
       fixedPos: c.fixedPos ? { ...c.fixedPos } : undefined,
       labelOffset: c.labelOffset ? { ...c.labelOffset } : undefined,
     };

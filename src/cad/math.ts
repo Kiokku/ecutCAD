@@ -79,6 +79,109 @@ export function angleBetweenDeg(v1: Vec2, v2: Vec2): number {
   return (Math.acos(cos) * 180) / Math.PI;
 }
 
+export interface SegmentAngleGeometry {
+  /** Infinite-line intersection vertex (null if lines are parallel) */
+  vertex: Vec2 | null;
+  /** Orientation signs [+1|-1, +1|-1] multiplying (a2-a1) and (b2-b1) to point along physical segments away from vertex */
+  orient: [1 | -1, 1 | -1];
+  /** Unit ray from vertex along physical segment 1 */
+  u1: Vec2;
+  /** Unit ray from vertex along physical segment 2 */
+  u2: Vec2;
+  /** Physical interior angle in degrees in [0, 180] */
+  angleDeg: number;
+  /** World-space angle (radians, Y-up) of u1 */
+  ang1: number;
+  /** World-space angle (radians, Y-up) of u2 */
+  ang2: number;
+  /** Signed shortest sweep from ang1 to ang2 in (-PI, PI]; |delta| = angleDeg in radians */
+  delta: number;
+  /** World-space angle (radians, Y-up) of the angle bisector */
+  midAng: number;
+}
+
+/**
+ * Compute the physical angle between two finite line segments [a1, a2] and [b1, b2].
+ *
+ * Unlike a raw directed-vector angleBetweenDeg(a2 - a1, b2 - b1) — which depends on
+ * arbitrary drawing order and reports an exterior deflection angle (e.g. 30° instead of
+ * 150°) on continuous polylines — this projects rays from the intersection vertex V toward
+ * each segment's physical midpoint, making the result 100% invariant to endpoint reversal.
+ *
+ * When `forcedOrient` is supplied (stored on an ANGLE constraint), those exact ray signs
+ * are preserved so editing the angle across 90° smoothly drives the same physical corner.
+ */
+export function computeSegmentAngleGeometry(
+  a1: Vec2,
+  a2: Vec2,
+  b1: Vec2,
+  b2: Vec2,
+  forcedOrient?: [1 | -1, 1 | -1]
+): SegmentAngleGeometry {
+  const d1 = normalize({ x: a2.x - a1.x, y: a2.y - a1.y });
+  const d2 = normalize({ x: b2.x - b1.x, y: b2.y - b1.y });
+  const inter = intersectInfiniteLines(a1, a2, b1, b2);
+  const vertex: Vec2 | null = inter ? { x: inter.x, y: inter.y } : null;
+
+  let s1: 1 | -1 = 1;
+  let s2: 1 | -1 = 1;
+
+  if (forcedOrient) {
+    s1 = forcedOrient[0];
+    s2 = forcedOrient[1];
+  } else if (inter) {
+    // (0.5 - tA) * (a2 - a1) = midpoint(L1) - vertex
+    const rA = 0.5 - inter.tA;
+    const rB = 0.5 - inter.tB;
+    const eps = 1e-6;
+    const hasA = Math.abs(rA) > eps;
+    const hasB = Math.abs(rB) > eps;
+
+    if (hasA && hasB) {
+      s1 = rA > 0 ? 1 : -1;
+      s2 = rB > 0 ? 1 : -1;
+    } else if (hasA && !hasB) {
+      // T-junction where V is the exact midpoint of segment 2: pick acute side
+      s1 = rA > 0 ? 1 : -1;
+      s2 = dot({ x: s1 * d1.x, y: s1 * d1.y }, d2) >= 0 ? 1 : -1;
+    } else if (!hasA && hasB) {
+      // T-junction where V is the exact midpoint of segment 1: pick acute side
+      s2 = rB > 0 ? 1 : -1;
+      s1 = dot(d1, { x: s2 * d2.x, y: s2 * d2.y }) >= 0 ? 1 : -1;
+    } else {
+      // Symmetric X-crossing at both midpoints: pick acute side
+      s1 = 1;
+      s2 = dot(d1, d2) >= 0 ? 1 : -1;
+    }
+  } else {
+    // Strictly parallel lines
+    s1 = 1;
+    s2 = dot(d1, d2) >= 0 ? 1 : -1;
+  }
+
+  const u1: Vec2 = { x: s1 * d1.x, y: s1 * d1.y };
+  const u2: Vec2 = { x: s2 * d2.x, y: s2 * d2.y };
+  const angleDeg = angleBetweenDeg(u1, u2);
+  const ang1 = Math.atan2(u1.y, u1.x);
+  const ang2 = Math.atan2(u2.y, u2.x);
+  let delta = ang2 - ang1;
+  while (delta > Math.PI) delta -= Math.PI * 2;
+  while (delta <= -Math.PI) delta += Math.PI * 2;
+  const midAng = ang1 + delta / 2;
+
+  return {
+    vertex,
+    orient: [s1, s2],
+    u1,
+    u2,
+    angleDeg,
+    ang1,
+    ang2,
+    delta,
+    midAng,
+  };
+}
+
 /**
  * Solve linear system A x = b using Gaussian elimination with partial pivoting.
  * A is n x n (will not be mutated). Returns null if singular.

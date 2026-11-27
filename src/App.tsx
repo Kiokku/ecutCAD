@@ -27,7 +27,7 @@ import {
   importDrawingFile,
   PresetBlueprint,
 } from './cad/importer';
-import { angleBetweenDeg, dist, pointToLineSignedDist, Vec2 } from './cad/math';
+import { computeSegmentAngleGeometry, dist, pointToLineSignedDist, Vec2 } from './cad/math';
 import {
   addParametricRectangle,
   applyChamfer,
@@ -715,16 +715,15 @@ export default function App() {
         const l1 = doc.entities[ents[0]] as LineEntity | undefined;
         const l2 = doc.entities[ents[1]] as LineEntity | undefined;
         if (!l1 || !l2 || l1.type !== 'LINE' || l2.type !== 'LINE') return;
-        const v1 = {
-          x: doc.points[l1.p2].x - doc.points[l1.p1].x,
-          y: doc.points[l1.p2].y - doc.points[l1.p1].y,
-        };
-        const v2 = {
-          x: doc.points[l2.p2].x - doc.points[l2.p1].x,
-          y: doc.points[l2.p2].y - doc.points[l2.p1].y,
-        };
+        const a1 = doc.points[l1.p1];
+        const a2 = doc.points[l1.p2];
+        const b1 = doc.points[l2.p1];
+        const b2 = doc.points[l2.p2];
+        if (!a1 || !a2 || !b1 || !b2) return;
+        const geom = computeSegmentAngleGeometry(a1, a2, b1, b2);
         candidate.entities = [l1.id, l2.id];
-        candidate.value = Number(angleBetweenDeg(v1, v2).toFixed(1));
+        candidate.value = Number(geom.angleDeg.toFixed(1));
+        candidate.angleOrient = geom.orient;
       } else {
         candidate.entities = ents.slice(0, type === 'HORIZONTAL' || type === 'VERTICAL' ? 1 : 2);
       }

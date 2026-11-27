@@ -8,6 +8,7 @@
 
 import {
   angleBetweenDeg,
+  computeSegmentAngleGeometry,
   dist,
   intersectInfiniteLines,
   pointToLineSignedDist,
@@ -159,9 +160,10 @@ function evaluateLineLine(
   const len1 = Math.hypot(v1.x, v1.y);
   const len2 = Math.hypot(v2.x, v2.y);
 
-  const rawAngle = angleBetweenDeg(v1, v2);
-  const acuteAngle = Math.min(rawAngle, 180 - rawAngle);
-  const perpDiff = Math.abs(90 - rawAngle);
+  const segAngle = computeSegmentAngleGeometry(g1.p1, g1.p2, g2.p1, g2.p2);
+  const physicalAngle = segAngle.angleDeg;
+  const acuteAngle = Math.min(physicalAngle, 180 - physicalAngle);
+  const perpDiff = Math.abs(90 - physicalAngle);
 
   // 1. Endpoint COINCIDENT proximity
   const closestPair = findClosestDistinctPointPair(doc, [l1.p1, l1.p2], [l2.p1, l2.p2]);
@@ -231,7 +233,7 @@ function evaluateLineLine(
     candidates.push({
       type: 'PERPENDICULAR',
       score,
-      reason: perpDiff <= 15 ? `接近直角 (${fmtDeg(rawAngle)})` : '施加 90° 垂直',
+      reason: perpDiff <= 15 ? `接近直角 (${fmtDeg(physicalAngle)})` : '施加 90° 垂直',
       candidate: { type: 'PERPENDICULAR', entities: [l1.id, l2.id] },
       previewAnchor:
         inter && dist(inter, getEntityMidpoint(doc, l1)!) < Math.max(len1, len2) * 2
@@ -263,11 +265,12 @@ function evaluateLineLine(
     candidates.push({
       type: 'ANGLE',
       score: 48,
-      reason: `当前夹角 ${fmtDeg(rawAngle)}`,
+      reason: `当前夹角 ${fmtDeg(physicalAngle)}`,
       candidate: {
         type: 'ANGLE',
         entities: [l1.id, l2.id],
-        value: Number(rawAngle.toFixed(1)),
+        value: Number(physicalAngle.toFixed(1)),
+        angleOrient: segAngle.orient,
       },
     });
   }
