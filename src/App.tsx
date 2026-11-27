@@ -1,0 +1,1230 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AlertOctagon, CheckCircle2, Info, X } from 'lucide-react';
+import {
+  DEFAULT_AUTO_CONSTRAIN_OPTIONS,
+  runAutoConstrain,
+} from './cad/autoConstrain';
+import {
+  applyBooleanOperation,
+  BooleanOpType,
+  ClosedContour,
+} from './cad/booleanOps';
+import { ConstraintFilterValue } from './cad/constraintFilter';
+import { diagnoseUnderConstrainedDof } from './cad/dofDiagnosis';
+import {
+  addArc,
+  addCircle,
+  addLine,
+  addPoint,
+  cloneDocument,
+  createEmptyDocument,
+  deleteConstraintFromDoc,
+  deleteEntitiesFromDoc,
+  scaleDocument,
+} from './cad/document';
+import {
+  buildParametricBracket,
+  importDrawingFile,
+  PresetBlueprint,
+} from './cad/importer';
+import { angleBetweenDeg, dist, pointToLineSignedDist, Vec2 } from './cad/math';
+import {
+  addParametricRectangle,
+  applyChamfer,
+  applyFillet,
+  tryAddConstraint,
+} from './cad/operations';
+import { resolveKeyboardShortcut } from './cad/shortcuts';
+import { solveDocument, validateDimensionValueChange } from './cad/solver';
+import {
+  buildProjectFilename,
+  deleteSketchFromLibrary,
+  loadDocumentFromStorage,
+  loadSketchLibrary,
+  renameSketchInLibrary,
+  SavedSketchRecord,
+  saveDocumentToStorage,
+  saveSketchAsCopyInLibrary,
+  saveSketchToLibrary,
+  serializeProjectFile,
+} from './cad/storage';
+import {
+  AutoConstrainOptions,
+  AutoConstrainReport,
+  CadConstraint,
+  CadDocument,
+  CircleEntity,
+  CONSTRAINT_META,
+  ConstraintId,
+  ConstraintType,
+  EntityId,
+  LineEntity,
+  PointId,
+  ToolMode,
+} from './cad/types';
+import { ArchiveExportModal } from './components/ArchiveExportModal';
+import { CadCanvas } from './components/CadCanvas';
+import { ConstraintRibbon } from './components/ConstraintRibbon';
+import { GuideModal } from './components/GuideModal';
+import { InspectorPanel, InspectorTab } from './components/InspectorPanel';
+import { SchemaModal } from './components/SchemaModal';
+import { SketchLibraryModal } from './components/SketchLibraryModal';
+import { ToolRail } from './components/ToolRail';
+import { TopBar } from './components/TopBar';
+
+interface BannerMessage {
+  kind: 'conflict' | 'success' | 'info';
+  title: string;
+  detail: string;
+  conflictEntities?: EntityId[];
+}
+
+export default function App() {
+  const [initialRestored] = useState(() => loadDocumentFromStorage());
+  const [savedSketches, setSavedSketches] = useState<SavedSketchRecord[]>(() => loadSketchLibrary());
+  const [doc, setDoc] = useState<CadDocument>(() => initialRestored?.doc ?? buildParametricBracket());
+  const [activePresetId, setActivePresetId] = useState<string | null>(() =>
+    initialRestored ? initialRestored.activePresetId : 'bracket'
+  );
+  const [activeSketchId, setActiveSketchId] = useState<string | null>(() => {
+    const candidate = initialRestored?.activeSketchId ?? null;
+    if (!candidate) return null;
+    return loadSketchLibrary().some((s) => s.id === candidate) ? candidate : null;
+  });
+  const [isDirty, setIsDirty] = useState<boolean>(false);
+  const [historyPast, setHistoryPast] = useState<CadDocument[]>([]);
+  const [historyFuture, setHistoryFuture] = useState<CadDocument[]>([]);
+
+  const [tool, setTool] = useState<ToolMode>('SELECT');
+  const [selectedEntities, setSelectedEntities] = useState<EntityId[]>([]);
+  const [selectedPoints, setSelectedPoints] = useState<PointId[]>([]);
+  const [hoveredConstraintId, setHoveredConstraintId] = useState<ConstraintId | null>(null);
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('constraints');
+
+  const [chamferSize, setChamferSize] = useState<number>(10);
+  const [filletRadius, setFilletRadius] = useState<number>(10);
+  const [chamferFirstLine, setChamferFirstLine] = useState<EntityId | null>(null);
+  const [dimFirstEntity, setDimFirstEntity] = useState<EntityId | null>(null);
+
+  const [autoOptions, setAutoOptions] = useState<AutoConstrainOptions>(
+    DEFAULT_AUTO_CONSTRAIN_OPTIONS
+  );
+  const [autoReport, setAutoReport] = useState<AutoConstrainReport | null>(null);
+  const [banner, setBanner] = useState<BannerMessage | null>(null);
+  const [fitTrigger, setFitTrigger] = useState<number>(0);
+  const [showSchemaModal, setShowSchemaModal] = useState<boolean>(false);
+  const [showGuideModal, setShowGuideModal] = useState<boolean>(false);
+  const [showArchiveModal, setShowArchiveModal] = useState<boolean>(false);
+  const [showLibraryModal, setShowLibraryModal] = useState<boolean>(false);
+  const [dofViewEnabled, setDofViewEnabled] = useState<boolean>(false);
+  const [constraintFilter, setConstraintFilter] = useState<ConstraintFilterValue>('ALL');
+  const [booleanOp, setBooleanOp] = useState<BooleanOpType>('UNION');
+  const [booleanLivePreview, setBooleanLivePreview] = useState<boolean>(true);
+  const [diagnosisActive, setDiagnosisActive] = useState<boolean>(false);
+  const [focusedDiagnosisIssueId, setFocusedDiagnosisIssueId] = useState<string | null>(null);
+
+  // Snapshot before drag so Undo reverts whole drag cleanly
+  const dragOriginDocRef = useRef<CadDocument | null>(null);
+
+  // Refs for periodic & lifecycle-safe localStorage autosave
+  const latestDocRef = useRef<{
+    doc: CadDocument;
+    activePresetId: string | null;
+    activeSketchId: string | null;
+  }>({
+    doc,
+    activePresetId,
+    activeSketchId,
+  });
+  const hasMountedRef = useRef(false);
+  const dirtyForAutosaveRef = useRef(false);
+
+  // Debounced save on document changes so edits persist quickly without thrashing during drags
+  useEffect(() => {
+    latestDocRef.current = { doc, activePresetId, activeSketchId };
+    if (!hasMountedRef.current) {
+      hasMountedRef.current = true;
+      return;
+    }
+    dirtyForAutosaveRef.current = true;
+    const timer = window.setTimeout(() => {
+      const res = saveDocumentToStorage(
+        latestDocRef.current.doc,
+        latestDocRef.current.activePresetId,
+        undefined,
+        Date.now(),
+        latestDocRef.current.activeSketchId
+      );
+      if (res.ok) {
+        dirtyForAutosaveRef.current = false;
+      }
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [doc, activePresetId, activeSketchId]);
+
+  // Periodic localStorage autosave (every 15s) + immediate flush before refresh/tab hide
+  useEffect(() => {
+    const flushAutosave = () => {
+      if (!dirtyForAutosaveRef.current) return;
+      const res = saveDocumentToStorage(
+        latestDocRef.current.doc,
+        latestDocRef.current.activePresetId,
+        undefined,
+        Date.now(),
+        latestDocRef.current.activeSketchId
+      );
+      if (res.ok) {
+        dirtyForAutosaveRef.current = false;
+      }
+    };
+
+    const intervalId = window.setInterval(flushAutosave, 15_000);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushAutosave();
+      }
+    };
+
+    window.addEventListener('beforeunload', flushAutosave);
+    window.addEventListener('pagehide', flushAutosave);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('beforeunload', flushAutosave);
+      window.removeEventListener('pagehide', flushAutosave);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, []);
+
+  const solveResult = useMemo(() => solveDocument(doc), [doc]);
+
+  const diagnosisReport = useMemo(
+    () => (diagnosisActive ? diagnoseUnderConstrainedDof(doc, solveResult) : null),
+    [diagnosisActive, doc, solveResult]
+  );
+
+  const diagnosticHighlight = useMemo(() => {
+    if (!diagnosisReport || diagnosisReport.status !== 'UNDER_CONSTRAINED') {
+      return { entityIds: [] as EntityId[], pointIds: [] as PointId[] };
+    }
+    if (focusedDiagnosisIssueId) {
+      const issue = diagnosisReport.issues.find((i) => i.id === focusedDiagnosisIssueId);
+      if (issue) {
+        return { entityIds: issue.entityIds, pointIds: issue.pointIds };
+      }
+    }
+    return {
+      entityIds: diagnosisReport.highlightedEntityIds,
+      pointIds: diagnosisReport.highlightedPointIds,
+    };
+  }, [diagnosisReport, focusedDiagnosisIssueId]);
+
+  const commitDoc = useCallback((nextDoc: CadDocument) => {
+    setDoc((prev) => {
+      setHistoryPast((past) => [...past.slice(-39), prev]);
+      setHistoryFuture([]);
+      return nextDoc;
+    });
+    setIsDirty(true);
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    setHistoryPast((past) => {
+      if (past.length === 0) return past;
+      const previous = past[past.length - 1];
+      setDoc((cur) => {
+        setHistoryFuture((f) => [cur, ...f.slice(0, 39)]);
+        return previous;
+      });
+      setIsDirty(true);
+      return past.slice(0, -1);
+    });
+    setBanner(null);
+  }, []);
+
+  const handleRedo = useCallback(() => {
+    setHistoryFuture((future) => {
+      if (future.length === 0) return future;
+      const next = future[0];
+      setDoc((cur) => {
+        setHistoryPast((p) => [...p.slice(-39), cur]);
+        return next;
+      });
+      setIsDirty(true);
+      return future.slice(1);
+    });
+    setBanner(null);
+  }, []);
+
+  const handleSelectTool = useCallback((nextTool: ToolMode) => {
+    setTool(nextTool);
+    setChamferFirstLine(null);
+    setDimFirstEntity(null);
+  }, []);
+
+  const handleDeleteSelected = useCallback(() => {
+    if (selectedEntities.length === 0) return;
+    const next = deleteEntitiesFromDoc(doc, selectedEntities);
+    commitDoc(next);
+    setSelectedEntities([]);
+    setSelectedPoints([]);
+    setBanner(null);
+  }, [commitDoc, doc, selectedEntities]);
+
+  // Preset switching
+  const handleSelectPreset = useCallback((preset: PresetBlueprint) => {
+    const next = preset.build();
+    setDoc(next);
+    setActivePresetId(preset.id);
+    setActiveSketchId(null);
+    setIsDirty(false);
+    setHistoryPast([]);
+    setHistoryFuture([]);
+    setSelectedEntities([]);
+    setSelectedPoints([]);
+    setHoveredConstraintId(null);
+    setChamferFirstLine(null);
+    setDimFirstEntity(null);
+    setAutoReport(null);
+    setConstraintFilter('ALL');
+    setDiagnosisActive(false);
+    setFocusedDiagnosisIssueId(null);
+    setFitTrigger((n) => n + 1);
+    setBanner({
+      kind: 'info',
+      title: `已加载：${preset.name}`,
+      detail: preset.recommendedAction,
+    });
+    if (preset.sourceFormat === 'DWG' || preset.sourceFormat === 'PDF') {
+      setInspectorTab('auto');
+    } else {
+      setInspectorTab('constraints');
+    }
+  }, []);
+
+  // Multi-Sketch Local Library & Lossless .ecut.json Project Handlers
+  const handleOpenSavedSketch = useCallback((record: SavedSketchRecord) => {
+    const loaded = cloneDocument(record.doc);
+    setDoc(loaded);
+    setActiveSketchId(record.id);
+    setActivePresetId(null);
+    setIsDirty(false);
+    setHistoryPast([]);
+    setHistoryFuture([]);
+    setSelectedEntities([]);
+    setSelectedPoints([]);
+    setHoveredConstraintId(null);
+    setChamferFirstLine(null);
+    setDimFirstEntity(null);
+    setAutoReport(null);
+    setConstraintFilter('ALL');
+    setDiagnosisActive(false);
+    setFocusedDiagnosisIssueId(null);
+    setInspectorTab('constraints');
+    setFitTrigger((n) => n + 1);
+    setBanner({
+      kind: 'info',
+      title: `已打开草图：${record.name}`,
+      detail: `共 ${record.entityCount} 个图元、${record.constraintCount} 项约束，修改后按 Ctrl+S 可直接更新保存。`,
+    });
+  }, []);
+
+  const handleSaveSketch = useCallback(() => {
+    const res = saveSketchToLibrary(doc, { sketchId: activeSketchId });
+    if (!res.ok) {
+      setBanner({
+        kind: 'conflict',
+        title: '本地保存失败',
+        detail: '浏览器本地存储空间可能已满或被禁用，建议点击「保存工程文件 (.ecut.json)」备份到电脑。',
+      });
+      return;
+    }
+    setSavedSketches(res.library);
+    setActiveSketchId(res.record.id);
+    setActivePresetId(null);
+    setDoc(cloneDocument(res.record.doc));
+    setIsDirty(false);
+    saveDocumentToStorage(res.record.doc, null, undefined, Date.now(), res.record.id);
+    setBanner({
+      kind: 'success',
+      title: `草图已保存：${res.record.name}`,
+      detail: `已存入「我的草图库」（${res.record.entityCount} 图元 · ${res.record.constraintCount} 约束），切换或新建草图时不会覆盖。`,
+    });
+  }, [activeSketchId, doc]);
+
+  const handleSaveSketchAs = useCallback(
+    (newName: string) => {
+      const res = saveSketchAsCopyInLibrary(doc, newName);
+      if (!res.ok) {
+        setBanner({
+          kind: 'conflict',
+          title: '另存为失败',
+          detail: '无法写入浏览器本地草图库，请尝试下载 .ecut.json 工程文件。',
+        });
+        return;
+      }
+      setSavedSketches(res.library);
+      setActiveSketchId(res.record.id);
+      setActivePresetId(null);
+      setDoc(cloneDocument(res.record.doc));
+      setIsDirty(false);
+      saveDocumentToStorage(res.record.doc, null, undefined, Date.now(), res.record.id);
+      setBanner({
+        kind: 'success',
+        title: `已另存为新草图：${res.record.name}`,
+        detail: '原草图保持不变，当前画布已切换至新保存的副本。',
+      });
+    },
+    [doc]
+  );
+
+  const handleRenameDocument = useCallback(
+    (nextName: string) => {
+      const trimmed = nextName.trim();
+      if (!trimmed || trimmed === doc.name) return;
+      const updatedDoc = { ...doc, name: trimmed };
+      setDoc(updatedDoc);
+      if (activeSketchId) {
+        const res = renameSketchInLibrary(activeSketchId, trimmed);
+        if (res.ok) {
+          setSavedSketches(res.library);
+          setBanner({
+            kind: 'success',
+            title: `已重命名为：${trimmed}`,
+            detail: '草图库中的对应名称已同步更新。',
+          });
+          return;
+        }
+      }
+      setIsDirty(true);
+    },
+    [activeSketchId, doc]
+  );
+
+  const handleRenameLibrarySketch = useCallback(
+    (sketchId: string, newName: string) => {
+      const res = renameSketchInLibrary(sketchId, newName);
+      if (!res.ok || !res.record) return;
+      setSavedSketches(res.library);
+      if (sketchId === activeSketchId) {
+        setDoc((prev) => ({ ...prev, name: res.record!.name }));
+      }
+    },
+    [activeSketchId]
+  );
+
+  const handleDuplicateLibrarySketch = useCallback((record: SavedSketchRecord) => {
+    const res = saveSketchAsCopyInLibrary(record.doc, `${record.name} 副本`);
+    if (!res.ok) return;
+    setSavedSketches(res.library);
+    setBanner({
+      kind: 'success',
+      title: `已复制草图：${res.record.name}`,
+      detail: '可在草图库中随时打开或重命名该副本。',
+    });
+  }, []);
+
+  const handleDeleteLibrarySketch = useCallback(
+    (sketchId: string) => {
+      const res = deleteSketchFromLibrary(sketchId);
+      if (!res.ok) return;
+      setSavedSketches(res.library);
+      if (sketchId === activeSketchId) {
+        setActiveSketchId(null);
+        setIsDirty(true);
+      }
+    },
+    [activeSketchId]
+  );
+
+  const handleDownloadProjectFile = useCallback(
+    (record?: SavedSketchRecord) => {
+      const targetDoc = record ? record.doc : doc;
+      const filename = buildProjectFilename(targetDoc.name);
+      const payload = serializeProjectFile(targetDoc);
+      const blob = new Blob([payload], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(url);
+      setBanner({
+        kind: 'success',
+        title: `已保存参数化工程文件：${filename}`,
+        detail: `已无损保存 ${Object.keys(targetDoc.entities).length} 个图元与 ${Object.keys(targetDoc.constraints).length} 项约束，后续可通过顶部「导入」随时恢复编辑。`,
+      });
+    },
+    [doc]
+  );
+
+  const handleNewSketch = useCallback(() => {
+    const blank = createEmptyDocument('新建零件草图');
+    setDoc(blank);
+    setHistoryPast([]);
+    setHistoryFuture([]);
+    setActivePresetId(null);
+    setActiveSketchId(null);
+    setIsDirty(false);
+    setSelectedEntities([]);
+    setSelectedPoints([]);
+    setAutoReport(null);
+    setConstraintFilter('ALL');
+    setDiagnosisActive(false);
+    setFocusedDiagnosisIssueId(null);
+    setFitTrigger((n) => n + 1);
+    setTool('LINE');
+    setBanner({
+      kind: 'info',
+      title: '已新建空白草图',
+      detail: '点击顶部草图名称可随时重命名；绘制完成后点击「保存」（Ctrl+S）即可存入我的草图库，或下载 .ecut.json 工程文件备份。',
+    });
+  }, []);
+
+  const handleImportFile = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        const res = importDrawingFile(file.name, text);
+        if (!res.ok || !res.doc) {
+          setBanner({
+            kind: 'conflict',
+            title: '图纸导入失败',
+            detail: res.message,
+          });
+          return;
+        }
+        commitDoc(res.doc);
+        setActivePresetId(null);
+        setActiveSketchId(null);
+        setSelectedEntities([]);
+        setSelectedPoints([]);
+        setAutoReport(null);
+        const hasConstraints = Object.keys(res.doc.constraints).length > 0;
+        setInspectorTab(file.name.toLowerCase().endsWith('.json') && hasConstraints ? 'constraints' : 'auto');
+        setFitTrigger((n) => n + 1);
+        setBanner({
+          kind: 'success',
+          title: `文件已导入：${file.name}`,
+          detail: res.message,
+        });
+      } catch {
+        setBanner({
+          kind: 'conflict',
+          title: '读取文件出错',
+          detail: '请检查文件是否损坏或受权限限制。',
+        });
+      }
+    },
+    [commitDoc]
+  );
+
+  // Drawing creation callbacks
+  const handleCreateLine = useCallback(
+    (
+      p1: { x: number; y: number; existingId?: PointId },
+      p2: { x: number; y: number; existingId?: PointId }
+    ): PointId | null => {
+      const next = cloneDocument(doc);
+      const id1 = p1.existingId && next.points[p1.existingId] ? p1.existingId : addPoint(next, p1.x, p1.y);
+      const id2 = p2.existingId && next.points[p2.existingId] ? p2.existingId : addPoint(next, p2.x, p2.y);
+      if (id1 === id2) return null;
+      const line = addLine(next, id1, id2);
+      commitDoc(next);
+      setSelectedEntities([line.id]);
+      setSelectedPoints([]);
+      setBanner(null);
+      return id2;
+    },
+    [commitDoc, doc]
+  );
+
+  const handleCreateRect = useCallback(
+    (x1: number, y1: number, x2: number, y2: number) => {
+      const { doc: next, entityIds } = addParametricRectangle(doc, x1, y1, x2, y2);
+      commitDoc(next);
+      setSelectedEntities(entityIds);
+      setSelectedPoints([]);
+      setBanner({
+        kind: 'info',
+        title: '已绘制参数化矩形',
+        detail: '系统已自动附带四边水平/竖直约束，可继续标注长宽尺寸或倒角/倒圆角。',
+      });
+    },
+    [commitDoc, doc]
+  );
+
+  const handleCreateCircle = useCallback(
+    (center: { x: number; y: number; existingId?: PointId }, radius: number) => {
+      const next = cloneDocument(doc);
+      const cid =
+        center.existingId && next.points[center.existingId]
+          ? center.existingId
+          : addPoint(next, center.x, center.y);
+      const circle = addCircle(next, cid, radius);
+      commitDoc(next);
+      setSelectedEntities([circle.id]);
+      setSelectedPoints([]);
+      setBanner(null);
+    },
+    [commitDoc, doc]
+  );
+
+  const handleCreateArc = useCallback(
+    (
+      center: { x: number; y: number; existingId?: PointId },
+      p1: Vec2,
+      p2: Vec2,
+      radius: number
+    ) => {
+      const next = cloneDocument(doc);
+      const cid =
+        center.existingId && next.points[center.existingId]
+          ? center.existingId
+          : addPoint(next, center.x, center.y);
+      const pid1 = addPoint(next, p1.x, p1.y);
+      const pid2 = addPoint(next, p2.x, p2.y);
+      const arc = addArc(next, cid, pid1, pid2, radius, true);
+      commitDoc(next);
+      setSelectedEntities([arc.id]);
+      setSelectedPoints([]);
+      setBanner(null);
+    },
+    [commitDoc, doc]
+  );
+
+  // Chamfer & Fillet 2-line pick handler
+  const handleCornerToolPick = useCallback(
+    (lineId: EntityId) => {
+      if (!chamferFirstLine) {
+        setChamferFirstLine(lineId);
+        setSelectedEntities([lineId]);
+        setBanner({
+          kind: 'info',
+          title: tool === 'CHAMFER' ? `倒角：已选第一条边 ${lineId}` : `倒圆角：已选第一条边 ${lineId}`,
+          detail: '请点击与之相交的第二条直线完成转角加工。',
+        });
+        return;
+      }
+
+      if (chamferFirstLine === lineId) return;
+
+      if (tool === 'CHAMFER') {
+        const res = applyChamfer(doc, chamferFirstLine, lineId, chamferSize);
+        if (!res.ok) {
+          setBanner({
+            kind: 'conflict',
+            title: '倒角失败',
+            detail: res.error ?? '无法在此两条直线间生成倒角。',
+            conflictEntities: [chamferFirstLine, lineId],
+          });
+        } else {
+          commitDoc(res.doc);
+          setSelectedEntities(res.newEntityId ? [res.newEntityId] : []);
+          setBanner({
+            kind: 'success',
+            title: `倒角完成（C${chamferSize}）`,
+            detail: `已修剪 ${chamferFirstLine} 与 ${lineId} 并生成倒角斜边。`,
+          });
+        }
+      } else if (tool === 'FILLET') {
+        const res = applyFillet(doc, chamferFirstLine, lineId, filletRadius);
+        if (!res.ok) {
+          setBanner({
+            kind: 'conflict',
+            title: '倒圆角失败',
+            detail: res.error ?? '无法在此两条直线间生成倒圆角。',
+            conflictEntities: [chamferFirstLine, lineId],
+          });
+        } else {
+          commitDoc(res.doc);
+          setSelectedEntities(res.newEntityId ? [res.newEntityId] : []);
+          setBanner({
+            kind: 'success',
+            title: `倒圆角完成（R${filletRadius}）`,
+            detail: `已修剪 ${chamferFirstLine} 与 ${lineId}，并自动施加相切与半径约束。`,
+          });
+        }
+      }
+      setChamferFirstLine(null);
+    },
+    [chamferFirstLine, chamferSize, commitDoc, doc, filletRadius, tool]
+  );
+
+  // Apply constraint (with Over-Constraint Interception!)
+  const handleApplyConstraint = useCallback(
+    (type: ConstraintType, overrideEntities?: EntityId[], overridePoints?: PointId[]) => {
+      const ents = overrideEntities ?? selectedEntities;
+      const pts = overridePoints ?? selectedPoints;
+
+      const candidate: Omit<CadConstraint, 'id'> = {
+        type,
+        entities: [],
+      };
+
+      if (type === 'COINCIDENT') {
+        candidate.points = pts.slice(0, 2);
+      } else if (type === 'FIXED') {
+        let targetPid: PointId | undefined = pts[0];
+        if (!targetPid && ents[0]) {
+          const e = doc.entities[ents[0]];
+          if (e?.type === 'LINE') targetPid = e.p1;
+          else if (e) targetPid = e.center;
+        }
+        if (!targetPid || !doc.points[targetPid]) return;
+        candidate.points = [targetPid];
+        candidate.fixedPos = { x: doc.points[targetPid].x, y: doc.points[targetPid].y };
+      } else if (type === 'DISTANCE') {
+        if (pts.length === 2) {
+          candidate.points = pts.slice(0, 2);
+          candidate.value = Number(dist(doc.points[pts[0]], doc.points[pts[1]]).toFixed(1));
+        } else if (ents.length === 1 && doc.entities[ents[0]]?.type === 'LINE') {
+          const l = doc.entities[ents[0]] as LineEntity;
+          candidate.entities = [l.id];
+          candidate.value = Number(dist(doc.points[l.p1], doc.points[l.p2]).toFixed(1));
+        } else if (ents.length === 2) {
+          const e1 = doc.entities[ents[0]];
+          const e2 = doc.entities[ents[1]];
+          candidate.entities = [ents[0], ents[1]];
+          if (e1?.type === 'LINE' && e2?.type === 'LINE') {
+            const m2 = {
+              x: (doc.points[e2.p1].x + doc.points[e2.p2].x) / 2,
+              y: (doc.points[e2.p1].y + doc.points[e2.p2].y) / 2,
+            };
+            candidate.value = Number(
+              Math.abs(pointToLineSignedDist(m2, doc.points[e1.p1], doc.points[e1.p2])).toFixed(1)
+            );
+          } else if (
+            (e1?.type === 'CIRCLE' || e1?.type === 'ARC') &&
+            (e2?.type === 'CIRCLE' || e2?.type === 'ARC')
+          ) {
+            candidate.value = Number(
+              dist(doc.points[e1.center], doc.points[e2.center]).toFixed(1)
+            );
+          }
+        }
+      } else if (type === 'RADIUS' || type === 'DIAMETER') {
+        const e = doc.entities[ents[0]];
+        if (!e || (e.type !== 'CIRCLE' && e.type !== 'ARC')) return;
+        candidate.entities = [e.id];
+        candidate.value = Number(
+          (type === 'DIAMETER' ? e.radius * 2 : e.radius).toFixed(1)
+        );
+      } else if (type === 'ANGLE') {
+        const l1 = doc.entities[ents[0]] as LineEntity | undefined;
+        const l2 = doc.entities[ents[1]] as LineEntity | undefined;
+        if (!l1 || !l2 || l1.type !== 'LINE' || l2.type !== 'LINE') return;
+        const v1 = {
+          x: doc.points[l1.p2].x - doc.points[l1.p1].x,
+          y: doc.points[l1.p2].y - doc.points[l1.p1].y,
+        };
+        const v2 = {
+          x: doc.points[l2.p2].x - doc.points[l2.p1].x,
+          y: doc.points[l2.p2].y - doc.points[l2.p1].y,
+        };
+        candidate.entities = [l1.id, l2.id];
+        candidate.value = Number(angleBetweenDeg(v1, v2).toFixed(1));
+      } else {
+        candidate.entities = ents.slice(0, type === 'HORIZONTAL' || type === 'VERTICAL' ? 1 : 2);
+      }
+
+      const res = tryAddConstraint(doc, candidate);
+      if (!res.check.allowed) {
+        setBanner({
+          kind: 'conflict',
+          title:
+            res.check.kind === 'REDUNDANT'
+              ? '过约束拦截：检测到冗余约束'
+              : res.check.kind === 'CONTRADICTORY'
+                ? '过约束拦截：检测到矛盾约束'
+                : '约束目标无效',
+          detail: res.check.reason ?? '系统已拦截该约束以防止草图过约束。',
+          conflictEntities: res.check.involvedEntityIds,
+        });
+        return;
+      }
+
+      commitDoc(res.doc);
+      setBanner({
+        kind: 'success',
+        title: `已添加约束：${CONSTRAINT_META[type].label}`,
+        detail: `求解器已收敛，当前剩余自由度 DOF = ${solveDocument(res.doc).dof}。`,
+      });
+    },
+    [commitDoc, doc, selectedEntities, selectedPoints]
+  );
+
+  // Global keyboard shortcuts (editing, saving, drafting tools, and context-sensitive geometric constraints)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        handleSaveSketch();
+        return;
+      }
+
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (selectedEntities.length > 0) {
+          e.preventDefault();
+          handleDeleteSelected();
+        }
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      if (e.key === '?' || (e.shiftKey && e.key === '/')) {
+        e.preventDefault();
+        setShowGuideModal((v) => !v);
+        return;
+      }
+
+      const action = resolveKeyboardShortcut(
+        e.key,
+        doc,
+        selectedEntities,
+        selectedPoints,
+        tool
+      );
+      if (action.kind === 'CONSTRAINT') {
+        e.preventDefault();
+        handleApplyConstraint(action.constraint);
+      } else if (action.kind === 'TOOL') {
+        e.preventDefault();
+        handleSelectTool(action.tool);
+      } else if (action.kind === 'HINT') {
+        setBanner({
+          kind: 'info',
+          title: action.title,
+          detail: action.detail,
+        });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    doc,
+    handleApplyConstraint,
+    handleDeleteSelected,
+    handleRedo,
+    handleSaveSketch,
+    handleSelectTool,
+    handleUndo,
+    selectedEntities,
+    selectedPoints,
+    tool,
+  ]);
+
+  // Smart Dimension tool click on canvas
+  const handleDimensionToolPick = useCallback(
+    (entityId: EntityId) => {
+      const e = doc.entities[entityId];
+      if (!e) return;
+
+      if (e.type === 'CIRCLE') {
+        handleApplyConstraint('DIAMETER', [e.id], []);
+        setDimFirstEntity(null);
+      } else if (e.type === 'ARC') {
+        handleApplyConstraint('RADIUS', [e.id], []);
+        setDimFirstEntity(null);
+      } else if (e.type === 'LINE') {
+        if (!dimFirstEntity) {
+          // Clicking a line directly dimensions its length immediately!
+          handleApplyConstraint('DISTANCE', [e.id], []);
+        } else {
+          handleApplyConstraint('DISTANCE', [dimFirstEntity, e.id], []);
+          setDimFirstEntity(null);
+        }
+      }
+    },
+    [dimFirstEntity, doc.entities, handleApplyConstraint]
+  );
+
+  // Live constrained dragging using softPulls
+  const handleDragPoints = useCallback(
+    (targets: { pointId: PointId; x: number; y: number }[], isEnd: boolean) => {
+      if (isEnd) {
+        if (dragOriginDocRef.current) {
+          const origin = dragOriginDocRef.current;
+          dragOriginDocRef.current = null;
+          setHistoryPast((past) => [...past.slice(-39), origin]);
+          setHistoryFuture([]);
+          setIsDirty(true);
+        }
+        return;
+      }
+      if (!dragOriginDocRef.current) {
+        dragOriginDocRef.current = doc;
+      }
+      setDoc((prev) => {
+        const res = solveDocument(prev, {
+          maxIterations: 22,
+          softPulls: targets.map((t) => ({ ...t, weight: 0.08 })),
+        });
+        return {
+          ...prev,
+          points: res.points,
+          entities: res.entities,
+        };
+      });
+    },
+    [doc]
+  );
+
+  // Dimension value edit handler
+  const handleEditDimensionValue = useCallback(
+    (constraintId: ConstraintId, newValue: number) => {
+      const res = validateDimensionValueChange(doc, constraintId, newValue);
+      if (!res.ok || !res.solvedDoc) {
+        const c = doc.constraints[constraintId];
+        setBanner({
+          kind: 'conflict',
+          title: '尺寸驱动求解失败',
+          detail: res.error ?? '当前尺寸数值与其他几何约束冲突。',
+          conflictEntities: c?.entities ?? [],
+        });
+        return;
+      }
+      commitDoc(res.solvedDoc);
+      setBanner({
+        kind: 'success',
+        title: `尺寸已更新为 ${newValue.toFixed(1)}`,
+        detail: '所有关联图元已按几何约束实时联动更新。',
+      });
+    },
+    [commitDoc, doc]
+  );
+
+  // Auto-Constrain execution
+  const handleRunAutoConstrain = useCallback(() => {
+    if (Object.keys(doc.entities).length === 0) {
+      setBanner({
+        kind: 'info',
+        title: '画布暂无图元',
+        detail: '请先绘制图形，或导入 DWG / PDF / DXF 图纸后再执行自动约束。',
+      });
+      return;
+    }
+    const { doc: nextDoc, report } = runAutoConstrain(doc, autoOptions);
+    commitDoc(nextDoc);
+    setAutoReport(report);
+    setInspectorTab('auto');
+    setBanner({
+      kind: 'success',
+      title: `自动约束完成：自由度 ${report.dofBefore} → ${report.dofAfter}`,
+      detail: `自动添加 ${report.geometricConstraintsAdded} 项几何约束与 ${report.dimensionsAdded} 项关键尺寸，拦截 ${report.redundantSkipped} 项冗余约束，约减少 ${report.dimensionsSaved} 项手动尺寸标注。`,
+    });
+  }, [autoOptions, commitDoc, doc]);
+
+  // Scale calibration
+  const handleScaleDocument = useCallback(
+    (factor: number) => {
+      const next = scaleDocument(doc, factor);
+      commitDoc(next);
+      setFitTrigger((n) => n + 1);
+      setBanner({
+        kind: 'success',
+        title: `整体比例校准完成（×${factor.toFixed(3)}）`,
+        detail: '已同步修正所有图元坐标、圆半径与尺寸标注。',
+      });
+    },
+    [commitDoc, doc]
+  );
+
+  const handleDeleteConstraint = useCallback(
+    (cid: ConstraintId) => {
+      commitDoc(deleteConstraintFromDoc(doc, cid));
+      setBanner(null);
+    },
+    [commitDoc, doc]
+  );
+
+  const handleDeleteEntity = useCallback(
+    (eid: EntityId) => {
+      commitDoc(deleteEntitiesFromDoc(doc, [eid]));
+      setSelectedEntities((prev) => prev.filter((id) => id !== eid));
+      setBanner(null);
+    },
+    [commitDoc, doc]
+  );
+
+  const handleSelectEntityFromTree = useCallback((id: EntityId, multi: boolean) => {
+    setSelectedEntities((prev) =>
+      multi ? (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]) : [id]
+    );
+    setSelectedPoints([]);
+  }, []);
+
+  const handleRunDiagnosis = useCallback(() => {
+    setDiagnosisActive(true);
+    setFocusedDiagnosisIssueId(null);
+    if (constraintFilter !== 'ALL') {
+      setConstraintFilter('ALL');
+    }
+  }, [constraintFilter]);
+
+  const handleQuickApplyConstraint = useCallback(
+    (candidate: Omit<CadConstraint, 'id'>) => {
+      const res = tryAddConstraint(doc, candidate);
+      if (!res.check.allowed) {
+        setBanner({
+          kind: 'conflict',
+          title: '约束未应用',
+          detail: res.check.reason ?? '该约束已被过约束检测拦截。',
+          conflictEntities: res.check.involvedEntityIds,
+        });
+        return;
+      }
+      commitDoc(res.doc);
+      setFocusedDiagnosisIssueId(null);
+      setBanner({
+        kind: 'success',
+        title: `已补充约束：${CONSTRAINT_META[candidate.type].label}`,
+        detail: `求解器已更新，当前剩余自由度 DOF = ${solveDocument(res.doc).dof}。`,
+      });
+    },
+    [commitDoc, doc]
+  );
+
+  const handleApplyBoolean = useCallback(
+    (contourA: ClosedContour, contourB: ClosedContour, op: BooleanOpType) => {
+      const res = applyBooleanOperation(doc, contourA, contourB, op);
+      if (!res.ok || !res.doc) {
+        setBanner({
+          kind: 'conflict',
+          title: '布尔运算未执行',
+          detail: res.error ?? '请确认所选的两个封闭轮廓存在有效重叠区域。',
+        });
+        return;
+      }
+      commitDoc(res.doc);
+      setSelectedEntities(res.addedEntityIds);
+      setSelectedPoints([]);
+      setBanner({
+        kind: 'success',
+        title: res.summary,
+        detail: '已保留完整撤销历史（Ctrl+Z 可回退），可点击顶部「一键自动约束」对新轮廓进行参数化约束。',
+      });
+    },
+    [commitDoc, doc]
+  );
+
+  return (
+    <div className="h-screen w-screen flex flex-col bg-slate-50 text-slate-900 overflow-hidden">
+      <TopBar
+        documentName={doc.name}
+        activePresetId={activePresetId}
+        activeSketchId={activeSketchId}
+        savedSketches={savedSketches}
+        isDirty={isDirty}
+        onSelectPreset={handleSelectPreset}
+        onSelectSavedSketch={handleOpenSavedSketch}
+        onOpenSketchLibrary={() => setShowLibraryModal(true)}
+        onRenameDocument={handleRenameDocument}
+        onNewSketch={handleNewSketch}
+        onSaveSketch={handleSaveSketch}
+        onSaveSketchAs={handleSaveSketchAs}
+        onDownloadProjectFile={() => handleDownloadProjectFile()}
+        onImportFile={handleImportFile}
+        onOpenExportModal={() => setShowArchiveModal(true)}
+        onRunAutoConstrain={handleRunAutoConstrain}
+        onOpenGuide={() => setShowGuideModal(true)}
+      />
+
+      <ConstraintRibbon
+        doc={doc}
+        tool={tool}
+        selectedEntities={selectedEntities}
+        selectedPoints={selectedPoints}
+        chamferSize={chamferSize}
+        filletRadius={filletRadius}
+        onChangeChamferSize={setChamferSize}
+        onChangeFilletRadius={setFilletRadius}
+        onApplyConstraint={(t) => handleApplyConstraint(t)}
+        onClearSelection={() => {
+          setSelectedEntities([]);
+          setSelectedPoints([]);
+          setChamferFirstLine(null);
+        }}
+      />
+
+      <main className="flex-1 flex min-h-0 overflow-hidden relative">
+        <ToolRail
+          tool={tool}
+          onSelectTool={handleSelectTool}
+          booleanLivePreview={booleanLivePreview}
+          onToggleBooleanLivePreview={() => setBooleanLivePreview((v) => !v)}
+          canUndo={historyPast.length > 0}
+          canRedo={historyFuture.length > 0}
+          hasSelection={selectedEntities.length > 0}
+          onUndo={handleUndo}
+          onRedo={handleRedo}
+          onDeleteSelected={handleDeleteSelected}
+        />
+
+        <div className="flex-1 flex flex-col relative min-w-0 min-h-0">
+          {/* Over-Constraint Interception / Solver Feedback Banner */}
+          {banner && (
+            <div
+              role={banner.kind === 'conflict' ? 'alert' : 'status'}
+              data-testid={banner.kind === 'conflict' ? 'overconstraint-alert' : 'status-banner'}
+              className={`absolute top-14 left-1/2 -translate-x-1/2 z-30 max-w-[660px] w-[calc(100%-32px)] px-3.5 py-2.5 rounded-md border shadow-md flex items-start gap-2.5 text-xs ${
+                banner.kind === 'conflict'
+                  ? 'bg-red-50 border-red-300 text-red-950'
+                  : banner.kind === 'success'
+                    ? 'bg-white border-emerald-300 text-slate-900'
+                    : 'bg-white border-slate-200 text-slate-800'
+              }`}
+            >
+              {banner.kind === 'conflict' && (
+                <AlertOctagon className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+              )}
+              {banner.kind === 'success' && (
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+              )}
+              {banner.kind === 'info' && (
+                <Info className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+              )}
+              <div className="flex-1 min-w-0">
+                <div className="font-semibold">{banner.title}</div>
+                <p className="mt-0.5 text-[11px] leading-relaxed opacity-90">{banner.detail}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBanner(null)}
+                aria-label="关闭提示"
+                className="p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          <CadCanvas
+            doc={doc}
+            solveResult={solveResult}
+            tool={tool}
+            dofViewEnabled={dofViewEnabled}
+            onToggleDofView={() => setDofViewEnabled((v) => !v)}
+            constraintFilter={constraintFilter}
+            onChangeConstraintFilter={setConstraintFilter}
+            selectedEntities={selectedEntities}
+            selectedPoints={selectedPoints}
+            conflictEntityIds={banner?.conflictEntities ?? []}
+            diagnosticEntityIds={diagnosticHighlight.entityIds}
+            diagnosticPointIds={diagnosticHighlight.pointIds}
+            hoveredConstraintId={hoveredConstraintId}
+            onHoverConstraint={setHoveredConstraintId}
+            fitTrigger={fitTrigger}
+            chamferFirstLine={chamferFirstLine}
+            onSelectEntities={(ents, pts) => {
+              setSelectedEntities(ents);
+              setSelectedPoints(pts ?? []);
+              if (banner?.kind === 'conflict') setBanner(null);
+            }}
+            onCreateLine={handleCreateLine}
+            onCreateRect={handleCreateRect}
+            onCreateCircle={handleCreateCircle}
+            onCreateArc={handleCreateArc}
+            onCornerToolPick={handleCornerToolPick}
+            onDimensionToolPick={handleDimensionToolPick}
+            onDragPoints={handleDragPoints}
+            onEditDimensionValue={handleEditDimensionValue}
+            onApplySmartConstraint={handleQuickApplyConstraint}
+            booleanOp={booleanOp}
+            onChangeBooleanOp={setBooleanOp}
+            booleanLivePreview={booleanLivePreview}
+            onToggleBooleanLivePreview={() => setBooleanLivePreview((v) => !v)}
+            onApplyBoolean={handleApplyBoolean}
+            onExitToSelect={() => handleSelectTool('SELECT')}
+          />
+        </div>
+
+        <InspectorPanel
+          doc={doc}
+          solveResult={solveResult}
+          activeTab={inspectorTab}
+          onChangeTab={setInspectorTab}
+          selectedEntities={selectedEntities}
+          hoveredConstraintId={hoveredConstraintId}
+          onHoverConstraint={setHoveredConstraintId}
+          onSelectEntity={handleSelectEntityFromTree}
+          onDeleteConstraint={handleDeleteConstraint}
+          onDeleteEntity={handleDeleteEntity}
+          onEditDimensionValue={handleEditDimensionValue}
+          autoOptions={autoOptions}
+          onChangeAutoOptions={setAutoOptions}
+          autoReport={autoReport}
+          onRunAutoConstrain={handleRunAutoConstrain}
+          onScaleDocument={handleScaleDocument}
+          onImportFile={handleImportFile}
+          onSelectPreset={handleSelectPreset}
+          onOpenSchemaModal={() => setShowSchemaModal(true)}
+          diagnosisReport={diagnosisReport}
+          focusedDiagnosisIssueId={focusedDiagnosisIssueId}
+          onRunDiagnosis={handleRunDiagnosis}
+          onCloseDiagnosis={() => {
+            setDiagnosisActive(false);
+            setFocusedDiagnosisIssueId(null);
+          }}
+          onHoverDiagnosisIssue={setFocusedDiagnosisIssueId}
+          onQuickApplyConstraint={handleQuickApplyConstraint}
+        />
+      </main>
+
+      {showSchemaModal && (
+        <SchemaModal doc={doc} onClose={() => setShowSchemaModal(false)} />
+      )}
+      {showGuideModal && (
+        <GuideModal onClose={() => setShowGuideModal(false)} />
+      )}
+      {showLibraryModal && (
+        <SketchLibraryModal
+          sketches={savedSketches}
+          activeSketchId={activeSketchId}
+          currentDocName={doc.name}
+          isDirty={isDirty}
+          onClose={() => setShowLibraryModal(false)}
+          onOpenSketch={handleOpenSavedSketch}
+          onSaveCurrent={handleSaveSketch}
+          onSaveAsCopy={handleSaveSketchAs}
+          onRenameSketch={handleRenameLibrarySketch}
+          onDuplicateSketch={handleDuplicateLibrarySketch}
+          onDeleteSketch={handleDeleteLibrarySketch}
+          onDownloadProjectFile={handleDownloadProjectFile}
+        />
+      )}
+      {showArchiveModal && (
+        <ArchiveExportModal
+          doc={doc}
+          solveResult={solveResult}
+          onClose={() => setShowArchiveModal(false)}
+          onExportComplete={(formatLabel, filename, summaryDetail) => {
+            setBanner({
+              kind: 'success',
+              title: `已导出 ${formatLabel}：${filename}`,
+              detail:
+                summaryDetail ??
+                `已生成文件 ${filename}，包含 ${Object.keys(doc.entities).length} 项图元与 ${Object.keys(doc.constraints).length} 项参数化约束。`,
+            });
+          }}
+        />
+      )}
+    </div>
+  );
+}

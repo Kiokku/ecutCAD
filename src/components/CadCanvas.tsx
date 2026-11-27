@@ -1,0 +1,2807 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Maximize2,
+  ZoomIn,
+  ZoomOut,
+  Grid3X3,
+  Eye,
+  Ruler,
+  Crosshair,
+  Gauge,
+  Filter,
+  X,
+  Sparkles,
+  Combine,
+  ArrowLeftRight,
+  RotateCcw,
+  Check,
+} from 'lucide-react';
+import {
+  BOOLEAN_OP_META,
+  BooleanOpType,
+  classifyPointInContour,
+  ClosedContour,
+  computeBooleanLoops,
+  computeBooleanPreviewMetrics,
+  ContourSegment,
+  detectClosedContours,
+  findContourByEntity,
+  segmentStart,
+} from '../cad/booleanOps';
+import {
+  computeConstraintFilterState,
+  ConstraintFilterValue,
+  DIMENSIONAL_FILTER_TYPES,
+  formatConstraintFilterOptionLabel,
+  GEOMETRIC_FILTER_TYPES,
+  isConstraintVisibleUnderFilter,
+} from '../cad/constraintFilter';
+import { computeConstraintMarkers, MarkerCategory } from '../cad/constraintMarkers';
+import { computeDocumentBounds } from '../cad/document';
+import { dist, pointToSegmentDist, Vec2 } from '../cad/math';
+import { computeSmartRecommendations } from '../cad/smartRecommendations';
+import {
+  ArcEntity,
+  CadConstraint,
+  CadDocument,
+  CadEntity,
+  CircleEntity,
+  CONSTRAINT_META,
+  ConstraintId,
+  DofLevel,
+  EntityId,
+  LineEntity,
+  PointId,
+  SolveResult,
+  ToolMode,
+} from '../cad/types';
+
+export interface CameraState {
+  /** World X at canvas center */
+  cx: number;
+  /** World Y at canvas center */
+  cy: number;
+  /** Screen pixels per millimeter */
+  scale: number;
+}
+
+interface DimensionHitBox {
+  constraintId: ConstraintId;
+  sx: number;
+  sy: number;
+  w: number;
+  h: number;
+}
+
+interface ConstraintHitBox {
+  constraintId: ConstraintId;
+  sx: number;
+  sy: number;
+  r: number;
+  tooltip: string;
+  entities: EntityId[];
+  points: PointId[];
+}
+
+interface SnapResult {
+  x: number;
+  y: number;
+  pointId?: PointId;
+  kind: 'NONE' | 'ENDPOINT' | 'MIDPOINT' | 'CENTER' | 'GRID';
+}
+
+interface CadCanvasProps {
+  doc: CadDocument;
+  solveResult: SolveResult;
+  tool: ToolMode;
+  dofViewEnabled: boolean;
+  onToggleDofView: () => void;
+  constraintFilter: ConstraintFilterValue;
+  onChangeConstraintFilter: (next: ConstraintFilterValue) => void;
+  selectedEntities: EntityId[];
+  selectedPoints: PointId[];
+  conflictEntityIds: EntityId[];
+  diagnosticEntityIds: EntityId[];
+  diagnosticPointIds: PointId[];
+  hoveredConstraintId: ConstraintId | null;
+  onHoverConstraint: (id: ConstraintId | null) => void;
+  fitTrigger: number;
+  chamferFirstLine: EntityId | null;
+  onSelectEntities: (ids: EntityId[], points?: PointId[]) => void;
+  onCreateLine: (p1: { x: number; y: number; existingId?: PointId }, p2: { x: number; y: number; existingId?: PointId }) => PointId | null;
+  onCreateRect: (x1: number, y1: number, x2: number, y2: number) => void;
+  onCreateCircle: (center: { x: number; y: number; existingId?: PointId }, radius: number) => void;
+  onCreateArc: (center: { x: number; y: number; existingId?: PointId }, p1: Vec2, p2: Vec2, radius: number) => void;
+  onCornerToolPick: (lineId: EntityId) => void;
+  onDimensionToolPick: (entityId: EntityId) => void;
+  onDragPoints: (targets: { pointId: PointId; x: number; y: number }[], isEnd: boolean) => void;
+  onEditDimensionValue: (constraintId: ConstraintId, newValue: number) => void;
+  onApplySmartConstraint: (candidate: Omit<CadConstraint, 'id'>) => void;
+  booleanOp: BooleanOpType;
+  onChangeBooleanOp: (op: BooleanOpType) => void;
+  booleanLivePreview: boolean;
+  onToggleBooleanLivePreview: () => void;
+  onApplyBoolean: (contourA: ClosedContour, contourB: ClosedContour, op: BooleanOpType) => void;
+  onExitToSelect?: () => void;
+}
+
+const DOF_PALETTE: Record<
+  DofLevel,
+  { stroke: string; halo: string; badgeBg: string; badgeBorder: string; badgeText: string }
+> = {
+  FULLY: {
+    stroke: '#16A34A',
+    halo: 'rgba(22, 163, 74, 0.16)',
+    badgeBg: 'rgba(240, 253, 244, 0.94)',
+    badgeBorder: '#86EFAC',
+    badgeText: '#15803D',
+  },
+  PARTIAL: {
+    stroke: '#D97706',
+    halo: 'rgba(217, 119, 6, 0.18)',
+    badgeBg: 'rgba(255, 251, 235, 0.94)',
+    badgeBorder: '#FCD34D',
+    badgeText: '#B45309',
+  },
+  HIGH: {
+    stroke: '#DC2626',
+    halo: 'rgba(220, 38, 38, 0.18)',
+    badgeBg: 'rgba(254, 242, 242, 0.94)',
+    badgeBorder: '#FCA5A5',
+    badgeText: '#B91C1C',
+  },
+};
+
+const NICE_GRID_STEPS = [1, 2, 5, 10, 20, 25, 50, 100, 200];
+
+function computeGridStep(scale: number): { minorStep: number; majorStep: number } {
+  const targetPx = 28;
+  const rawStep = targetPx / Math.max(scale, 0.01);
+  const minorStep = NICE_GRID_STEPS.find((s) => s >= rawStep) ?? 200;
+  return { minorStep, majorStep: minorStep * 5 };
+}
+
+export const CadCanvas: React.FC<CadCanvasProps> = ({
+  doc,
+  solveResult,
+  tool,
+  dofViewEnabled,
+  onToggleDofView,
+  constraintFilter,
+  onChangeConstraintFilter,
+  selectedEntities,
+  selectedPoints,
+  conflictEntityIds,
+  diagnosticEntityIds,
+  diagnosticPointIds,
+  hoveredConstraintId,
+  onHoverConstraint,
+  fitTrigger,
+  chamferFirstLine,
+  onSelectEntities,
+  onCreateLine,
+  onCreateRect,
+  onCreateCircle,
+  onCreateArc,
+  onCornerToolPick,
+  onDimensionToolPick,
+  onDragPoints,
+  onEditDimensionValue,
+  onApplySmartConstraint,
+  booleanOp,
+  onChangeBooleanOp,
+  booleanLivePreview,
+  onToggleBooleanLivePreview,
+  onApplyBoolean,
+  onExitToSelect,
+}) => {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  const [size, setSize] = useState({ width: 960, height: 640 });
+  const [camera, setCamera] = useState<CameraState>({ cx: 0, cy: 0, scale: 3.4 });
+  const [cursorWorld, setCursorWorld] = useState<Vec2>({ x: 0, y: 0 });
+  const [showGrid, setShowGrid] = useState(true);
+  const [showConstraints, setShowConstraints] = useState(true);
+  const [showDimensions, setShowDimensions] = useState(true);
+  const [snapEnabled, setSnapEnabled] = useState(true);
+
+  const filterState = useMemo(
+    () => computeConstraintFilterState(doc, constraintFilter),
+    [doc, constraintFilter]
+  );
+
+  const [hoveredEntityId, setHoveredEntityId] = useState<EntityId | null>(null);
+  const [hoveredPointId, setHoveredPointId] = useState<PointId | null>(null);
+  const [hoveredMarkerTip, setHoveredMarkerTip] = useState<{
+    sx: number;
+    sy: number;
+    text: string;
+  } | null>(null);
+  const [hoveredSmartRecId, setHoveredSmartRecId] = useState<string | null>(null);
+  const [activeSnap, setActiveSnap] = useState<SnapResult | null>(null);
+
+  // Interactive drawing draft state
+  const [lineStart, setLineStart] = useState<{ x: number; y: number; existingId?: PointId } | null>(null);
+  const [rectStart, setRectStart] = useState<Vec2 | null>(null);
+  const [circleCenter, setCircleCenter] = useState<{ x: number; y: number; existingId?: PointId } | null>(null);
+  const [arcDraft, setArcDraft] = useState<{
+    center: { x: number; y: number; existingId?: PointId };
+    p1?: Vec2;
+    radius?: number;
+  } | null>(null);
+
+  // Inline dimension editor popover state
+  const [inlineDim, setInlineDim] = useState<{
+    constraintId: ConstraintId;
+    sx: number;
+    sy: number;
+    value: string;
+    label: string;
+    unit: string;
+  } | null>(null);
+
+  // Smart constraint recommendations when exactly 2 entities are selected
+  const smartRecs = useMemo(() => {
+    if (tool !== 'SELECT' || inlineDim || selectedEntities.length !== 2) return null;
+    return computeSmartRecommendations(doc, selectedEntities);
+  }, [doc, inlineDim, selectedEntities, tool]);
+
+  useEffect(() => {
+    setHoveredSmartRecId(null);
+  }, [selectedEntities]);
+
+  // Boolean tool closed-contour detection, selection (A/B), hover & live preview
+  const closedContours = useMemo(
+    () => (tool === 'BOOLEAN' ? detectClosedContours(doc) : []),
+    [doc, tool]
+  );
+  const [booleanContourAId, setBooleanContourAId] = useState<string | null>(null);
+  const [booleanContourBId, setBooleanContourBId] = useState<string | null>(null);
+  const [hoveredBooleanContourId, setHoveredBooleanContourId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (tool !== 'BOOLEAN') {
+      setBooleanContourAId(null);
+      setBooleanContourBId(null);
+      setHoveredBooleanContourId(null);
+    }
+  }, [tool]);
+
+  // Clear stale contour IDs whenever the document changes (e.g. after apply or preset switch)
+  useEffect(() => {
+    if (booleanContourAId && !closedContours.some((c) => c.id === booleanContourAId)) {
+      setBooleanContourAId(null);
+    }
+    if (booleanContourBId && !closedContours.some((c) => c.id === booleanContourBId)) {
+      setBooleanContourBId(null);
+    }
+  }, [booleanContourAId, booleanContourBId, closedContours]);
+
+  const booleanContourA = useMemo(
+    () => closedContours.find((c) => c.id === booleanContourAId) ?? null,
+    [booleanContourAId, closedContours]
+  );
+  const booleanContourB = useMemo(
+    () => closedContours.find((c) => c.id === booleanContourBId) ?? null,
+    [booleanContourBId, closedContours]
+  );
+  const hoveredBooleanContour = useMemo(
+    () => closedContours.find((c) => c.id === hoveredBooleanContourId) ?? null,
+    [closedContours, hoveredBooleanContourId]
+  );
+
+  const booleanPreview = useMemo(() => {
+    if (tool !== 'BOOLEAN' || !booleanContourA) return null;
+    const targetB =
+      booleanContourB ??
+      (booleanLivePreview && hoveredBooleanContour && hoveredBooleanContour.id !== booleanContourA.id
+        ? hoveredBooleanContour
+        : null);
+    if (!targetB) return null;
+    const computed = computeBooleanLoops(booleanContourA, targetB, booleanOp);
+    return {
+      targetB,
+      locked: Boolean(booleanContourB),
+      metrics: computed.ok && computed.loops.length > 0 ? computeBooleanPreviewMetrics(computed.loops) : null,
+      ...computed,
+    };
+  }, [booleanContourA, booleanContourB, booleanLivePreview, booleanOp, hoveredBooleanContour, tool]);
+
+  // Enter executes locked Boolean operation; Escape clears A/B selection before exiting
+  useEffect(() => {
+    if (tool !== 'BOOLEAN') return;
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'Enter' && booleanContourA && booleanContourB && booleanPreview?.ok) {
+        e.preventDefault();
+        onApplyBoolean(booleanContourA, booleanContourB, booleanOp);
+        setBooleanContourAId(null);
+        setBooleanContourBId(null);
+      } else if (e.key === 'Escape' && (booleanContourAId || booleanContourBId)) {
+        e.preventDefault();
+        e.stopPropagation();
+        setBooleanContourAId(null);
+        setBooleanContourBId(null);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [
+    booleanContourA,
+    booleanContourAId,
+    booleanContourB,
+    booleanContourBId,
+    booleanOp,
+    booleanPreview,
+    onApplyBoolean,
+    tool,
+  ]);
+
+  // Drag / pan refs
+  const isPanningRef = useRef(false);
+  const panStartRef = useRef<{ mx: number; my: number; cx: number; cy: number }>({
+    mx: 0,
+    my: 0,
+    cx: 0,
+    cy: 0,
+  });
+  const draggingRef = useRef<{
+    pointIds: PointId[];
+    origPositions: Record<PointId, Vec2>;
+    startWorld: Vec2;
+  } | null>(null);
+  const dimHitBoxesRef = useRef<DimensionHitBox[]>([]);
+  const constraintHitBoxesRef = useRef<ConstraintHitBox[]>([]);
+
+  // Reset in-progress draft when tool changes
+  useEffect(() => {
+    setLineStart(null);
+    setRectStart(null);
+    setCircleCenter(null);
+    setArcDraft(null);
+  }, [tool]);
+
+  // Escape cancels active drawing chain first; if no draft is active, returns to SELECT tool
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (lineStart || rectStart || circleCenter || arcDraft || inlineDim) {
+          setLineStart(null);
+          setRectStart(null);
+          setCircleCenter(null);
+          setArcDraft(null);
+          setInlineDim(null);
+        } else if (tool !== 'SELECT') {
+          onExitToSelect?.();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [arcDraft, circleCenter, inlineDim, lineStart, onExitToSelect, rectStart, tool]);
+
+  // Measure container via ResizeObserver
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const update = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setSize({ width: Math.floor(rect.width), height: Math.floor(rect.height) });
+      }
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Fit viewport to document bounds
+  const fitToDocument = useCallback(() => {
+    const b = computeDocumentBounds(doc);
+    const w = Math.max(40, b.maxX - b.minX);
+    const h = Math.max(40, b.maxY - b.minY);
+    const padX = Math.max(120, size.width * 0.24);
+    const padY = Math.max(120, size.height * 0.24);
+    const scaleX = (size.width - padX) / w;
+    const scaleY = (size.height - padY) / h;
+    const nextScale = Math.max(0.4, Math.min(12, Math.min(scaleX, scaleY)));
+    setCamera({
+      cx: (b.minX + b.maxX) / 2,
+      cy: (b.minY + b.maxY) / 2,
+      scale: nextScale,
+    });
+  }, [doc, size.width, size.height]);
+
+  useEffect(() => {
+    fitToDocument();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fitTrigger, size.width > 0 && size.height > 0]);
+
+  // Coordinate conversions (CAD world is Y-up in mm)
+  const worldToScreen = useCallback(
+    (wx: number, wy: number): Vec2 => ({
+      x: size.width / 2 + (wx - camera.cx) * camera.scale,
+      y: size.height / 2 - (wy - camera.cy) * camera.scale,
+    }),
+    [camera, size]
+  );
+
+  const screenToWorld = useCallback(
+    (sx: number, sy: number): Vec2 => ({
+      x: camera.cx + (sx - size.width / 2) / camera.scale,
+      y: camera.cy - (sy - size.height / 2) / camera.scale,
+    }),
+    [camera, size]
+  );
+
+  // Snap cursor to vertices, midpoints, circle centers, or grid
+  const computeSnap = useCallback(
+    (rawWorld: Vec2): SnapResult => {
+      if (!snapEnabled) return { x: rawWorld.x, y: rawWorld.y, kind: 'NONE' };
+      const snapTolWorld = 11 / camera.scale;
+
+      // 1. Existing vertices / centers
+      let bestDist = snapTolWorld;
+      let bestPt: SnapResult | null = null;
+      for (const pt of Object.values(doc.points)) {
+        const d = dist(rawWorld, pt);
+        if (d < bestDist) {
+          bestDist = d;
+          bestPt = { x: pt.x, y: pt.y, pointId: pt.id, kind: 'ENDPOINT' };
+        }
+      }
+      if (bestPt) return bestPt;
+
+      // 2. Line midpoints
+      for (const e of Object.values(doc.entities)) {
+        if (e.type === 'LINE') {
+          const a = doc.points[e.p1];
+          const b = doc.points[e.p2];
+          if (!a || !b) continue;
+          const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+          if (dist(rawWorld, mid) < snapTolWorld) {
+            return { x: mid.x, y: mid.y, kind: 'MIDPOINT' };
+          }
+        }
+      }
+
+      // 3. Adaptive grid snap (5mm)
+      const gridStep = camera.scale > 4 ? 5 : 10;
+      const gx = Math.round(rawWorld.x / gridStep) * gridStep;
+      const gy = Math.round(rawWorld.y / gridStep) * gridStep;
+      if (Math.hypot(rawWorld.x - gx, rawWorld.y - gy) < 7 / camera.scale) {
+        return { x: gx, y: gy, kind: 'GRID' };
+      }
+
+      return { x: rawWorld.x, y: rawWorld.y, kind: 'NONE' };
+    },
+    [camera.scale, doc.entities, doc.points, snapEnabled]
+  );
+
+  // Hit-test constraint markers, dimension boxes, points, and entities under screen position
+  const hitTest = useCallback(
+    (
+      sx: number,
+      sy: number
+    ): {
+      pointId: PointId | null;
+      entityId: EntityId | null;
+      dimId: ConstraintId | null;
+      markerBox: ConstraintHitBox | null;
+    } => {
+      // Check dimension callout boxes first
+      for (const box of dimHitBoxesRef.current) {
+        if (
+          sx >= box.sx - box.w / 2 &&
+          sx <= box.sx + box.w / 2 &&
+          sy >= box.sy - box.h / 2 &&
+          sy <= box.sy + box.h / 2
+        ) {
+          return { pointId: null, entityId: null, dimId: box.constraintId, markerBox: null };
+        }
+      }
+
+      // Check geometric constraint micro-icons
+      for (const mbox of constraintHitBoxesRef.current) {
+        if (Math.hypot(sx - mbox.sx, sy - mbox.sy) <= mbox.r + 2) {
+          return { pointId: null, entityId: null, dimId: null, markerBox: mbox };
+        }
+      }
+
+      const w = screenToWorld(sx, sy);
+      const ptTol = 9 / camera.scale;
+      let hitPt: PointId | null = null;
+      let bestPtDist = ptTol;
+      for (const p of Object.values(doc.points)) {
+        const d = dist(w, p);
+        if (d < bestPtDist) {
+          bestPtDist = d;
+          hitPt = p.id;
+        }
+      }
+
+      const entTol = 8 / camera.scale;
+      let hitEnt: EntityId | null = null;
+      let bestEntDist = entTol;
+      for (const e of Object.values(doc.entities)) {
+        let d = Infinity;
+        if (e.type === 'LINE') {
+          const a = doc.points[e.p1];
+          const b = doc.points[e.p2];
+          if (a && b) d = pointToSegmentDist(w, a, b);
+        } else if (e.type === 'CIRCLE') {
+          const c = doc.points[e.center];
+          if (c) d = Math.abs(dist(w, c) - e.radius);
+        } else if (e.type === 'ARC') {
+          const c = doc.points[e.center];
+          const p1 = doc.points[e.p1];
+          const p2 = doc.points[e.p2];
+          if (c && p1 && p2) {
+            const radDist = Math.abs(dist(w, c) - e.radius);
+            // Check angular range
+            const a1 = Math.atan2(p1.y - c.y, p1.x - c.x);
+            const a2 = Math.atan2(p2.y - c.y, p2.x - c.x);
+            const ap = Math.atan2(w.y - c.y, w.x - c.x);
+            const norm = (ang: number) => ((ang % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+            const s = norm(e.ccw ? a1 : a2);
+            const en = norm(e.ccw ? a2 : a1);
+            const p = norm(ap);
+            const inSpan = s <= en ? p >= s - 0.12 && p <= en + 0.12 : p >= s - 0.12 || p <= en + 0.12;
+            if (inSpan) d = radDist;
+          }
+        }
+        if (d < bestEntDist) {
+          bestEntDist = d;
+          hitEnt = e.id;
+        }
+      }
+
+      return { pointId: hitPt, entityId: hitEnt, dimId: null, markerBox: null };
+    },
+    [camera.scale, doc.entities, doc.points, screenToWorld]
+  );
+
+  // Render entire CAD scene onto HiDPI Canvas
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.floor(size.width * dpr);
+    canvas.height = Math.floor(size.height * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // 1. Crisp light engineering blueprint drafting paper background
+    ctx.fillStyle = '#F8FAFC';
+    ctx.fillRect(0, 0, size.width, size.height);
+
+    // 2. Precision Engineering Grid (with major-axis coordinate alignment ticks)
+    if (showGrid) {
+      const { minorStep, majorStep } = computeGridStep(camera.scale);
+
+      const topLeft = screenToWorld(0, 0);
+      const botRight = screenToWorld(size.width, size.height);
+      const xStart = Math.floor(topLeft.x / minorStep) * minorStep;
+      const xEnd = Math.ceil(botRight.x / minorStep) * minorStep;
+      const yStart = Math.floor(botRight.y / minorStep) * minorStep;
+      const yEnd = Math.ceil(topLeft.y / minorStep) * minorStep;
+
+      ctx.lineWidth = 1;
+      for (let x = xStart; x <= xEnd; x += minorStep) {
+        const sx = Math.round(worldToScreen(x, 0).x) + 0.5;
+        const isMajor = Math.abs(x % majorStep) < 1e-6;
+        ctx.strokeStyle = isMajor ? '#DCE3ED' : '#EFF3F8';
+        ctx.beginPath();
+        ctx.moveTo(sx, 0);
+        ctx.lineTo(sx, size.height);
+        ctx.stroke();
+      }
+      for (let y = yStart; y <= yEnd; y += minorStep) {
+        const sy = Math.round(worldToScreen(0, y).y) + 0.5;
+        const isMajor = Math.abs(y % majorStep) < 1e-6;
+        ctx.strokeStyle = isMajor ? '#DCE3ED' : '#EFF3F8';
+        ctx.beginPath();
+        ctx.moveTo(0, sy);
+        ctx.lineTo(size.width, sy);
+        ctx.stroke();
+      }
+
+      // Origin axes (X = red tint, Y = emerald tint, subtle hairline)
+      const origin = worldToScreen(0, 0);
+      ctx.strokeStyle = 'rgba(220, 38, 38, 0.24)';
+      ctx.beginPath();
+      ctx.moveTo(0, origin.y);
+      ctx.lineTo(size.width, origin.y);
+      ctx.stroke();
+
+      ctx.strokeStyle = 'rgba(22, 163, 74, 0.24)';
+      ctx.beginPath();
+      ctx.moveTo(origin.x, 0);
+      ctx.lineTo(origin.x, size.height);
+      ctx.stroke();
+
+      // Subtle coordinate tick labels at major grid intervals along X/Y axes
+      ctx.save();
+      ctx.fillStyle = '#94A3B8';
+      ctx.font = '500 9.5px "IBM Plex Mono", monospace';
+      const xAxisLabelY = Math.min(Math.max(origin.y + 11, 56), size.height - 34);
+      const yAxisLabelX = Math.min(Math.max(origin.x + 6, 10), size.width - 42);
+
+      const xMajorStart = Math.floor(topLeft.x / majorStep) * majorStep;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (let x = xMajorStart; x <= xEnd; x += majorStep) {
+        if (Math.abs(x) < 1e-6) continue;
+        const sx = worldToScreen(x, 0).x;
+        if (sx < 28 || sx > size.width - 28) continue;
+        ctx.fillText(String(Math.round(x)), sx, xAxisLabelY);
+      }
+
+      const yMajorStart = Math.floor(botRight.y / majorStep) * majorStep;
+      ctx.textAlign = 'left';
+      for (let y = yMajorStart; y <= yEnd; y += majorStep) {
+        if (Math.abs(y) < 1e-6) continue;
+        const sy = worldToScreen(0, y).y;
+        if (sy < 54 || sy > size.height - 34) continue;
+        ctx.fillText(String(Math.round(y)), yAxisLabelX, sy);
+      }
+      ctx.restore();
+
+      // Origin triad marker
+      ctx.strokeStyle = '#94A3B8';
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.moveTo(origin.x, origin.y);
+      ctx.lineTo(origin.x + 22, origin.y);
+      ctx.moveTo(origin.x, origin.y);
+      ctx.lineTo(origin.x, origin.y - 22);
+      ctx.stroke();
+
+      ctx.fillStyle = '#64748B';
+      ctx.font = '600 10px "IBM Plex Mono", monospace';
+      ctx.fillText('X', origin.x + 25, origin.y + 3);
+      ctx.fillText('Y', origin.x - 3, origin.y - 26);
+    }
+
+    // Entities highlighted by hovering a constraint in inspector
+    const hoveredConstraint = hoveredConstraintId ? doc.constraints[hoveredConstraintId] : null;
+    const hoveredConstraintEnts = new Set<EntityId>(hoveredConstraint?.entities ?? []);
+    const conflictSet = new Set<EntityId>(conflictEntityIds);
+    const diagnosticEntSet = new Set<EntityId>(diagnosticEntityIds);
+    const diagnosticPtSet = new Set<PointId>(diagnosticPointIds);
+    const selectedSet = new Set<EntityId>(selectedEntities);
+
+    // Helper to draw a compact DOF count micro-badge when DOF View is active
+    const drawDofTag = (x: number, y: number, remaining: number, level: DofLevel) => {
+      const pal = DOF_PALETTE[level];
+      const text = `${remaining} DOF`;
+      ctx.save();
+      ctx.setLineDash([]);
+      ctx.font = '600 9.5px "IBM Plex Mono", monospace';
+      const tw = ctx.measureText(text).width + 8;
+      const th = 14;
+      ctx.fillStyle = pal.badgeBg;
+      ctx.strokeStyle = pal.badgeBorder;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(x - tw / 2, y - th / 2, tw, th, 3);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = pal.badgeText;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text, x, y + 0.5);
+      ctx.restore();
+    };
+
+    // 3. Draw CAD Entities
+    for (const e of Object.values(doc.entities)) {
+      const isSelected = selectedSet.has(e.id) || chamferFirstLine === e.id;
+      const isConflict = conflictSet.has(e.id);
+      const isConstraintHovered = hoveredConstraintEnts.has(e.id);
+      const isHovered = hoveredEntityId === e.id;
+      const isFully = solveResult.entityStatus[e.id] === 'FULLY';
+      const dofInfo = solveResult.entityDof[e.id];
+      const dofPal = dofInfo ? DOF_PALETTE[dofInfo.level] : DOF_PALETTE.HIGH;
+
+      const isFilterMatch = filterState.isActive && filterState.matchingEntityIds.has(e.id);
+      const isDimmedByFilter = filterState.isActive && !isFilterMatch && !isSelected && !isConflict;
+      const isDiagnostic = !filterState.isActive && diagnosticEntSet.has(e.id);
+
+      let strokeColor = dofViewEnabled ? dofPal.stroke : isFully ? '#0F172A' : '#2563EB';
+      let lineWidth = dofViewEnabled ? 2.5 : 2.0;
+
+      if (e.construction && !dofViewEnabled) {
+        strokeColor = '#64748B';
+        lineWidth = 1.2;
+      } else if (e.construction && dofViewEnabled) {
+        lineWidth = 1.7;
+      }
+      if (isDiagnostic) {
+        if (!dofViewEnabled) strokeColor = '#D97706';
+        lineWidth = 2.9;
+      }
+      if (isFilterMatch) {
+        if (!dofViewEnabled) strokeColor = '#7C3AED';
+        lineWidth = 2.8;
+      }
+      if (isDimmedByFilter && !dofViewEnabled) {
+        strokeColor = '#94A3B8';
+        lineWidth = 1.5;
+      }
+      if (isHovered || isConstraintHovered) {
+        if (!dofViewEnabled) strokeColor = '#0284C7';
+        lineWidth = 3.0;
+      }
+      if (isSelected) {
+        if (!dofViewEnabled) strokeColor = '#EA580C';
+        lineWidth = 3.0;
+      }
+      if (isConflict) {
+        strokeColor = '#DC2626';
+        lineWidth = 3.2;
+      }
+
+      const strokeEntityPath = () => {
+        if (e.type === 'LINE') {
+          const a = doc.points[e.p1];
+          const b = doc.points[e.p2];
+          if (!a || !b) return;
+          const sa = worldToScreen(a.x, a.y);
+          const sb = worldToScreen(b.x, b.y);
+          ctx.beginPath();
+          ctx.moveTo(sa.x, sa.y);
+          ctx.lineTo(sb.x, sb.y);
+          ctx.stroke();
+        } else if (e.type === 'CIRCLE') {
+          const c = doc.points[e.center];
+          if (!c) return;
+          const sc = worldToScreen(c.x, c.y);
+          const sr = e.radius * camera.scale;
+          ctx.beginPath();
+          ctx.arc(sc.x, sc.y, Math.max(1, sr), 0, Math.PI * 2);
+          ctx.stroke();
+        } else if (e.type === 'ARC') {
+          const c = doc.points[e.center];
+          const p1 = doc.points[e.p1];
+          const p2 = doc.points[e.p2];
+          if (!c || !p1 || !p2) return;
+          const sc = worldToScreen(c.x, c.y);
+          const sr = e.radius * camera.scale;
+          const a1 = Math.atan2(-(p1.y - c.y), p1.x - c.x);
+          const a2 = Math.atan2(-(p2.y - c.y), p2.x - c.x);
+          ctx.beginPath();
+          ctx.arc(sc.x, sc.y, Math.max(1, sr), a1, a2, e.ccw);
+          ctx.stroke();
+        }
+      };
+
+      // Highlight halo under entities for Constraint Filter, DOF Diagnosis, or DOF View
+      if (isFilterMatch) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(124, 58, 237, 0.24)';
+        ctx.lineWidth = 9;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        strokeEntityPath();
+        ctx.restore();
+      } else if (isDiagnostic) {
+        ctx.save();
+        ctx.strokeStyle =
+          dofInfo && dofInfo.level === 'HIGH'
+            ? 'rgba(239, 68, 68, 0.26)'
+            : 'rgba(245, 158, 11, 0.30)';
+        ctx.lineWidth = 10;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        strokeEntityPath();
+        ctx.restore();
+      } else if (dofViewEnabled) {
+        ctx.save();
+        if (isDimmedByFilter) ctx.globalAlpha = 0.22;
+        ctx.strokeStyle = isSelected ? 'rgba(234, 88, 12, 0.28)' : dofPal.halo;
+        ctx.lineWidth = isSelected ? 9 : 7.5;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        strokeEntityPath();
+        ctx.restore();
+      }
+
+      ctx.save();
+      if (isDimmedByFilter) ctx.globalAlpha = 0.24;
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = lineWidth;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      if (e.construction) {
+        ctx.setLineDash([7, 4, 2, 4]);
+      }
+
+      if (e.type === 'LINE') {
+        const a = doc.points[e.p1];
+        const b = doc.points[e.p2];
+        if (a && b) {
+          const sa = worldToScreen(a.x, a.y);
+          const sb = worldToScreen(b.x, b.y);
+          ctx.beginPath();
+          ctx.moveTo(sa.x, sa.y);
+          ctx.lineTo(sb.x, sb.y);
+          ctx.stroke();
+
+          const mx = (sa.x + sb.x) / 2;
+          const my = (sa.y + sb.y) / 2;
+          const isMostlyVertical = Math.abs(sb.y - sa.y) > Math.abs(sb.x - sa.x);
+          const tagX = isMostlyVertical ? mx - 20 : mx;
+          const tagY = isMostlyVertical ? my : my + 14;
+
+          // Subtle entity ID tag positioned below line midpoint so it never collides with constraint glyphs above
+          if (isSelected || isConflict || isConstraintHovered || isFilterMatch || isDiagnostic) {
+            ctx.setLineDash([]);
+            ctx.font = '600 10px "IBM Plex Mono", monospace';
+            const label =
+              (dofViewEnabled || isDiagnostic) && dofInfo
+                ? `${e.id} · +${dofInfo.remaining} DOF`
+                : e.id;
+            const tw = ctx.measureText(label).width + 8;
+            ctx.fillStyle = isConflict
+              ? '#DC2626'
+              : isSelected
+                ? '#EA580C'
+                : isConstraintHovered
+                  ? '#0284C7'
+                  : isFilterMatch
+                    ? '#7C3AED'
+                    : '#D97706';
+            ctx.beginPath();
+            ctx.roundRect(tagX - tw / 2, tagY - 7.5, tw, 15, 3);
+            ctx.fill();
+            ctx.fillStyle = '#FFFFFF';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(label, tagX, tagY + 0.5);
+          } else if (dofViewEnabled && dofInfo && !isDimmedByFilter && (dofInfo.remaining > 0 || isHovered)) {
+            drawDofTag(tagX, tagY, dofInfo.remaining, dofInfo.level);
+          }
+        }
+      } else if (e.type === 'CIRCLE') {
+        const c = doc.points[e.center];
+        if (c) {
+          const sc = worldToScreen(c.x, c.y);
+          const sr = e.radius * camera.scale;
+          ctx.beginPath();
+          ctx.arc(sc.x, sc.y, Math.max(1, sr), 0, Math.PI * 2);
+          ctx.stroke();
+
+          // Subtle center crosshair
+          ctx.setLineDash([]);
+          ctx.lineWidth = 1;
+          ctx.strokeStyle = isSelected
+            ? '#EA580C'
+            : isFilterMatch && !dofViewEnabled
+              ? '#7C3AED'
+              : isDiagnostic && !dofViewEnabled
+                ? '#D97706'
+                : dofViewEnabled
+                  ? dofPal.stroke
+                  : '#94A3B8';
+          ctx.beginPath();
+          ctx.moveTo(sc.x - 5, sc.y);
+          ctx.lineTo(sc.x + 5, sc.y);
+          ctx.moveTo(sc.x, sc.y - 5);
+          ctx.lineTo(sc.x, sc.y + 5);
+          ctx.stroke();
+
+          if ((isFilterMatch || isDiagnostic) && !isSelected && !isConflict) {
+            ctx.font = '600 10px "IBM Plex Mono", monospace';
+            const label =
+              (dofViewEnabled || isDiagnostic) && dofInfo
+                ? `${e.id} · +${dofInfo.remaining} DOF`
+                : e.id;
+            const tw = ctx.measureText(label).width + 8;
+            const ty = sc.y + Math.max(12, sr) + 11;
+            ctx.fillStyle = isFilterMatch ? '#7C3AED' : '#D97706';
+            ctx.beginPath();
+            ctx.roundRect(sc.x - tw / 2, ty - 7.5, tw, 15, 3);
+            ctx.fill();
+            ctx.fillStyle = '#FFFFFF';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(label, sc.x, ty + 0.5);
+          } else if (dofViewEnabled && dofInfo && !isDimmedByFilter && (dofInfo.remaining > 0 || isHovered || isSelected)) {
+            drawDofTag(sc.x, sc.y + Math.max(12, sr) + 11, dofInfo.remaining, dofInfo.level);
+          }
+        }
+      } else if (e.type === 'ARC') {
+        const c = doc.points[e.center];
+        const p1 = doc.points[e.p1];
+        const p2 = doc.points[e.p2];
+        if (c && p1 && p2) {
+          const sc = worldToScreen(c.x, c.y);
+          const sr = e.radius * camera.scale;
+          // Screen Y is flipped relative to CAD world Y!
+          const a1 = Math.atan2(-(p1.y - c.y), p1.x - c.x);
+          const a2 = Math.atan2(-(p2.y - c.y), p2.x - c.x);
+          ctx.beginPath();
+          ctx.arc(sc.x, sc.y, Math.max(1, sr), a1, a2, e.ccw);
+          ctx.stroke();
+
+          if (isDiagnostic && dofInfo && !isSelected && !isConflict) {
+            const midA = Math.atan2((p1.y + p2.y) / 2 - c.y, (p1.x + p2.x) / 2 - c.x);
+            const tagPos = worldToScreen(
+              c.x + Math.cos(midA) * e.radius,
+              c.y + Math.sin(midA) * e.radius
+            );
+            ctx.setLineDash([]);
+            ctx.font = '600 10px "IBM Plex Mono", monospace';
+            const label = `${e.id} · +${dofInfo.remaining} DOF`;
+            const tw = ctx.measureText(label).width + 8;
+            ctx.fillStyle = '#D97706';
+            ctx.beginPath();
+            ctx.roundRect(tagPos.x - tw / 2, tagPos.y + 6.5, tw, 15, 3);
+            ctx.fill();
+            ctx.fillStyle = '#FFFFFF';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(label, tagPos.x, tagPos.y + 14.5);
+          } else if (dofViewEnabled && dofInfo && !isDimmedByFilter && (dofInfo.remaining > 0 || isHovered || isSelected)) {
+            const midA = Math.atan2((p1.y + p2.y) / 2 - c.y, (p1.x + p2.x) / 2 - c.x);
+            const tagPos = worldToScreen(
+              c.x + Math.cos(midA) * e.radius,
+              c.y + Math.sin(midA) * e.radius
+            );
+            drawDofTag(tagPos.x, tagPos.y + 14, dofInfo.remaining, dofInfo.level);
+          }
+        }
+      }
+      ctx.restore();
+    }
+
+    // 4. Draw Lightweight Vector Geometric Constraint Micro-Icons on Canvas
+    const nextConstraintBoxes: ConstraintHitBox[] = [];
+    const filterIsGeometric =
+      constraintFilter !== 'ALL' && !CONSTRAINT_META[constraintFilter].isDimensional;
+    const filterIsDimensional =
+      constraintFilter !== 'ALL' && CONSTRAINT_META[constraintFilter].isDimensional;
+
+    if ((showConstraints && !filterIsDimensional) || filterIsGeometric) {
+      const allMarkers = computeConstraintMarkers(doc);
+      const markers = filterIsGeometric
+        ? allMarkers.filter((m) => m.type === constraintFilter)
+        : allMarkers;
+      const glyphPlacedCount: Record<string, number> = {};
+
+      const categoryPalette: Record<
+        MarkerCategory,
+        { stroke: string; border: string; bg: string; hiBg: string; hiBorder: string }
+      > = {
+        ORIENTATION: {
+          stroke: '#1D4ED8',
+          border: 'rgba(37, 99, 235, 0.34)',
+          bg: 'rgba(255, 255, 255, 0.92)',
+          hiBg: '#DBEAFE',
+          hiBorder: '#2563EB',
+        },
+        POSITION: {
+          stroke: '#047857',
+          border: 'rgba(5, 150, 105, 0.38)',
+          bg: 'rgba(255, 255, 255, 0.92)',
+          hiBg: '#D1FAE5',
+          hiBorder: '#059669',
+        },
+        RELATION: {
+          stroke: '#0369A1',
+          border: 'rgba(2, 132, 199, 0.36)',
+          bg: 'rgba(255, 255, 255, 0.92)',
+          hiBg: '#E0F2FE',
+          hiBorder: '#0284C7',
+        },
+      };
+
+      const drawMicroVectorIcon = (
+        type: CadConstraint['type'],
+        cx: number,
+        cy: number,
+        color: string
+      ) => {
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.fillStyle = color;
+        ctx.lineWidth = 1.35;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+
+        switch (type) {
+          case 'HORIZONTAL':
+            ctx.beginPath();
+            ctx.moveTo(cx - 4.5, cy);
+            ctx.lineTo(cx + 4.5, cy);
+            ctx.stroke();
+            break;
+          case 'VERTICAL':
+            ctx.beginPath();
+            ctx.moveTo(cx, cy - 4.5);
+            ctx.lineTo(cx, cy + 4.5);
+            ctx.stroke();
+            break;
+          case 'PARALLEL':
+            ctx.beginPath();
+            ctx.moveTo(cx - 3.5, cy + 4);
+            ctx.lineTo(cx + 0.5, cy - 4);
+            ctx.moveTo(cx - 0.5, cy + 4);
+            ctx.lineTo(cx + 3.5, cy - 4);
+            ctx.stroke();
+            break;
+          case 'PERPENDICULAR':
+            ctx.beginPath();
+            ctx.moveTo(cx - 4.5, cy + 3.5);
+            ctx.lineTo(cx + 4.5, cy + 3.5);
+            ctx.moveTo(cx, cy + 3.5);
+            ctx.lineTo(cx, cy - 4);
+            ctx.stroke();
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(cx, cy + 0.5);
+            ctx.lineTo(cx + 3, cy + 0.5);
+            ctx.lineTo(cx + 3, cy + 3.5);
+            ctx.stroke();
+            break;
+          case 'COLLINEAR':
+            ctx.beginPath();
+            ctx.moveTo(cx - 4.5, cy + 2);
+            ctx.lineTo(cx - 1, cy + 2);
+            ctx.moveTo(cx + 1, cy + 2);
+            ctx.lineTo(cx + 4.5, cy + 2);
+            ctx.moveTo(cx - 3, cy - 2);
+            ctx.lineTo(cx + 3, cy - 2);
+            ctx.stroke();
+            break;
+          case 'CONCENTRIC':
+            ctx.beginPath();
+            ctx.arc(cx, cy, 4.3, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(cx, cy, 1.7, 0, Math.PI * 2);
+            ctx.stroke();
+            break;
+          case 'TANGENT':
+            ctx.beginPath();
+            ctx.arc(cx - 1, cy + 1, 3.2, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(cx - 4.5, cy - 3.5);
+            ctx.lineTo(cx + 4.5, cy - 1);
+            ctx.stroke();
+            break;
+          case 'EQUAL':
+            ctx.beginPath();
+            ctx.moveTo(cx - 4, cy - 1.8);
+            ctx.lineTo(cx + 4, cy - 1.8);
+            ctx.moveTo(cx - 4, cy + 1.8);
+            ctx.lineTo(cx + 4, cy + 1.8);
+            ctx.stroke();
+            break;
+          case 'COINCIDENT':
+            ctx.beginPath();
+            ctx.arc(cx, cy, 3.8, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(cx, cy, 1.5, 0, Math.PI * 2);
+            ctx.fill();
+            break;
+          case 'FIXED':
+            // Crisp datum anchor symbol
+            ctx.beginPath();
+            ctx.arc(cx, cy - 2.6, 1.5, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(cx, cy - 1);
+            ctx.lineTo(cx, cy + 4);
+            ctx.moveTo(cx - 3.5, cy + 1.8);
+            ctx.quadraticCurveTo(cx, cy + 4.8, cx + 3.5, cy + 1.8);
+            ctx.stroke();
+            break;
+          default:
+            break;
+        }
+        ctx.restore();
+      };
+
+      // Draw dashed relationship connectors for all paired markers under an active geometric filter, or on hover
+      const pairsByConstraint = new Map<ConstraintId, typeof markers>();
+      for (const m of markers) {
+        if (filterIsGeometric || m.constraintId === hoveredConstraintId) {
+          const list = pairsByConstraint.get(m.constraintId) ?? [];
+          list.push(m);
+          pairsByConstraint.set(m.constraintId, list);
+        }
+      }
+      for (const [, pair] of pairsByConstraint) {
+        if (pair.length >= 2) {
+          const s1 = worldToScreen(pair[0].x, pair[0].y);
+          const s2 = worldToScreen(pair[1].x, pair[1].y);
+          ctx.save();
+          ctx.strokeStyle = filterIsGeometric
+            ? 'rgba(124, 58, 237, 0.58)'
+            : 'rgba(37, 99, 235, 0.55)';
+          ctx.lineWidth = filterIsGeometric ? 1.5 : 1.25;
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(s1.x, s1.y);
+          ctx.lineTo(s2.x, s2.y);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      for (const m of markers) {
+        const idx = glyphPlacedCount[m.anchorKey] ?? 0;
+        glyphPlacedCount[m.anchorKey] = idx + 1;
+        const s = worldToScreen(m.x, m.y);
+        const isHi = hoveredConstraintId === m.constraintId || filterIsGeometric;
+        const pal = categoryPalette[m.category];
+
+        // Offset neatly next to the exact constraint point so it never covers the vertex itself
+        const gx = s.x + 12 + idx * 20;
+        const gy = s.y - 12;
+
+        ctx.save();
+        // Delicate 1px hairline leader tick from exact constraint point to first micro-icon
+        if (idx === 0) {
+          ctx.strokeStyle = filterIsGeometric
+            ? '#7C3AED'
+            : isHi
+              ? pal.hiBorder
+              : 'rgba(148, 163, 184, 0.55)';
+          ctx.lineWidth = filterIsGeometric ? 1.3 : 1;
+          ctx.beginPath();
+          ctx.moveTo(s.x + 2, s.y - 2);
+          ctx.lineTo(gx - 6, gy + 6);
+          ctx.stroke();
+        }
+
+        const badgeHalf = filterIsGeometric ? 9.5 : 8;
+        ctx.fillStyle = filterIsGeometric ? '#F5F3FF' : isHi ? pal.hiBg : pal.bg;
+        ctx.strokeStyle = filterIsGeometric ? '#7C3AED' : isHi ? pal.hiBorder : pal.border;
+        ctx.lineWidth = filterIsGeometric ? 1.6 : isHi ? 1.4 : 1;
+        ctx.beginPath();
+        ctx.roundRect(gx - badgeHalf, gy - badgeHalf, badgeHalf * 2, badgeHalf * 2, 4);
+        ctx.fill();
+        ctx.stroke();
+
+        drawMicroVectorIcon(m.type, gx, gy, filterIsGeometric ? '#6D28D9' : pal.stroke);
+        ctx.restore();
+
+        nextConstraintBoxes.push({
+          constraintId: m.constraintId,
+          sx: gx,
+          sy: gy,
+          r: badgeHalf + 1,
+          tooltip: m.tooltip,
+          entities: m.entities,
+          points: m.points,
+        });
+      }
+    }
+    constraintHitBoxesRef.current = nextConstraintBoxes;
+
+    // 5. Draw Dimensional Constraints (Engineering Dimension Lines & Clickable Value Labels)
+    const nextDimBoxes: DimensionHitBox[] = [];
+    if ((showDimensions && !filterIsGeometric) || filterIsDimensional) {
+      const drawArrow = (x: number, y: number, angle: number, color: string) => {
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.rotate(angle);
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(-7, -2.5);
+        ctx.lineTo(-7, 2.5);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      };
+
+      const drawDimBox = (
+        c: CadConstraint,
+        sx: number,
+        sy: number,
+        text: string,
+        isHi: boolean
+      ) => {
+        ctx.save();
+        ctx.font = '600 11px "IBM Plex Mono", monospace';
+        const tw = ctx.measureText(text).width + 12;
+        const th = 19;
+        ctx.fillStyle = filterIsDimensional ? '#F5F3FF' : isHi ? '#FEF3C7' : '#FFFFFF';
+        ctx.strokeStyle = filterIsDimensional ? '#7C3AED' : isHi ? '#D97706' : '#CBD5E1';
+        ctx.lineWidth = filterIsDimensional ? 1.4 : 1;
+        ctx.beginPath();
+        ctx.roundRect(sx - tw / 2, sy - th / 2, tw, th, 3);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = filterIsDimensional ? '#5B21B6' : isHi ? '#92400E' : '#0F172A';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(text, sx, sy + 0.5);
+        ctx.restore();
+
+        nextDimBoxes.push({ constraintId: c.id, sx, sy, w: tw, h: th });
+      };
+
+      for (const c of Object.values(doc.constraints)) {
+        const meta = CONSTRAINT_META[c.type];
+        if (!meta.isDimensional || c.value === undefined) continue;
+        if (!isConstraintVisibleUnderFilter(c, constraintFilter)) continue;
+        const isHi = hoveredConstraintId === c.id;
+        const dimColor = filterIsDimensional ? '#7C3AED' : isHi ? '#D97706' : '#64748B';
+
+        if (c.type === 'DISTANCE') {
+          let pA: Vec2 | null = null;
+          let pB: Vec2 | null = null;
+
+          if (c.points && c.points.length === 2) {
+            pA = doc.points[c.points[0]] ?? null;
+            pB = doc.points[c.points[1]] ?? null;
+          } else if (c.entities.length === 1) {
+            const e = doc.entities[c.entities[0]];
+            if (e?.type === 'LINE') {
+              pA = doc.points[e.p1] ?? null;
+              pB = doc.points[e.p2] ?? null;
+            }
+          } else if (c.entities.length === 2) {
+            const e1 = doc.entities[c.entities[0]];
+            const e2 = doc.entities[c.entities[1]];
+            if (e1?.type === 'LINE' && e2?.type === 'LINE') {
+              const a1 = doc.points[e1.p1], a2 = doc.points[e1.p2];
+              const b1 = doc.points[e2.p1], b2 = doc.points[e2.p2];
+              if (a1 && a2 && b1 && b2) {
+                pA = { x: (a1.x + a2.x) / 2, y: (a1.y + a2.y) / 2 };
+                pB = { x: (b1.x + b2.x) / 2, y: (b1.y + b2.y) / 2 };
+              }
+            } else if (
+              (e1?.type === 'CIRCLE' || e1?.type === 'ARC') &&
+              (e2?.type === 'CIRCLE' || e2?.type === 'ARC')
+            ) {
+              pA = doc.points[e1.center] ?? null;
+              pB = doc.points[e2.center] ?? null;
+            }
+          }
+
+          if (pA && pB) {
+            const sA = worldToScreen(pA.x, pA.y);
+            const sB = worldToScreen(pB.x, pB.y);
+            const dx = sB.x - sA.x;
+            const dy = sB.y - sA.y;
+            const lenPx = Math.hypot(dx, dy);
+            if (lenPx < 6) continue;
+
+            // Normal offset (push outward from sketch center slightly)
+            let nx = -dy / lenPx;
+            let ny = dx / lenPx;
+            const midW = { x: (pA.x + pB.x) / 2, y: (pA.y + pB.y) / 2 };
+            const sMid = worldToScreen(midW.x, midW.y);
+            const sCenter = worldToScreen(camera.cx, camera.cy);
+            if ((sMid.x - sCenter.x) * nx + (sMid.y - sCenter.y) * ny < 0) {
+              nx = -nx;
+              ny = -ny;
+            }
+
+            const offsetPx = c.points ? 18 : 26;
+            const dA = { x: sA.x + nx * offsetPx, y: sA.y + ny * offsetPx };
+            const dB = { x: sB.x + nx * offsetPx, y: sB.y + ny * offsetPx };
+
+            ctx.save();
+            ctx.strokeStyle = dimColor;
+            ctx.lineWidth = 1;
+            // Extension lines
+            ctx.beginPath();
+            ctx.moveTo(sA.x + nx * 4, sA.y + ny * 4);
+            ctx.lineTo(dA.x + nx * 4, dA.y + ny * 4);
+            ctx.moveTo(sB.x + nx * 4, sB.y + ny * 4);
+            ctx.lineTo(dB.x + nx * 4, dB.y + ny * 4);
+            // Dimension line
+            ctx.moveTo(dA.x, dA.y);
+            ctx.lineTo(dB.x, dB.y);
+            ctx.stroke();
+
+            const ang = Math.atan2(dB.y - dA.y, dB.x - dA.x);
+            drawArrow(dB.x, dB.y, ang, dimColor);
+            drawArrow(dA.x, dA.y, ang + Math.PI, dimColor);
+            ctx.restore();
+
+            drawDimBox(c, (dA.x + dB.x) / 2, (dA.y + dB.y) / 2, `${c.value.toFixed(1)}`, isHi);
+          }
+        } else if (c.type === 'RADIUS' || c.type === 'DIAMETER') {
+          const e = doc.entities[c.entities[0]];
+          if (e && (e.type === 'CIRCLE' || e.type === 'ARC')) {
+            const ctr = doc.points[e.center];
+            if (!ctr) continue;
+            const sc = worldToScreen(ctr.x, ctr.y);
+            const sr = e.radius * camera.scale;
+            const ang = e.type === 'CIRCLE' ? -Math.PI / 4 : -Math.PI / 3;
+            const edgeX = sc.x + Math.cos(ang) * sr;
+            const edgeY = sc.y + Math.sin(ang) * sr;
+            const labelX = sc.x + Math.cos(ang) * (sr + 26);
+            const labelY = sc.y + Math.sin(ang) * (sr + 26);
+
+            ctx.save();
+            ctx.strokeStyle = dimColor;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(sc.x, sc.y);
+            ctx.lineTo(labelX, labelY);
+            ctx.stroke();
+            drawArrow(edgeX, edgeY, ang, dimColor);
+            ctx.restore();
+
+            const prefix = c.type === 'DIAMETER' ? 'Ø' : 'R';
+            drawDimBox(c, labelX, labelY, `${prefix}${c.value.toFixed(1)}`, isHi);
+          }
+        } else if (c.type === 'ANGLE' && c.entities.length === 2) {
+          const e1 = doc.entities[c.entities[0]] as LineEntity | undefined;
+          const e2 = doc.entities[c.entities[1]] as LineEntity | undefined;
+          if (e1?.type === 'LINE' && e2?.type === 'LINE') {
+            const m1 = worldToScreen(
+              (doc.points[e1.p1].x + doc.points[e1.p2].x) / 2,
+              (doc.points[e1.p1].y + doc.points[e1.p2].y) / 2
+            );
+            const m2 = worldToScreen(
+              (doc.points[e2.p1].x + doc.points[e2.p2].x) / 2,
+              (doc.points[e2.p1].y + doc.points[e2.p2].y) / 2
+            );
+            drawDimBox(c, (m1.x + m2.x) / 2, (m1.y + m2.y) / 2, `${c.value.toFixed(1)}°`, isHi);
+          }
+        }
+      }
+    }
+    dimHitBoxesRef.current = nextDimBoxes;
+
+    // 6. Draw Vertices / Endpoints
+    const selPtSet = new Set<PointId>(selectedPoints);
+    const matchingEntityPointIds = new Set<PointId>();
+    if (filterState.isActive) {
+      for (const eid of filterState.matchingEntityIds) {
+        const ent = doc.entities[eid];
+        if (!ent) continue;
+        if (ent.type === 'LINE') {
+          matchingEntityPointIds.add(ent.p1);
+          matchingEntityPointIds.add(ent.p2);
+        } else if (ent.type === 'CIRCLE') {
+          matchingEntityPointIds.add(ent.center);
+        } else if (ent.type === 'ARC') {
+          matchingEntityPointIds.add(ent.center);
+          matchingEntityPointIds.add(ent.p1);
+          matchingEntityPointIds.add(ent.p2);
+        }
+      }
+    }
+
+    for (const p of Object.values(doc.points)) {
+      const s = worldToScreen(p.x, p.y);
+      const isPtSel = selPtSet.has(p.id);
+      const isPtHov = hoveredPointId === p.id;
+      const isPtFilterDirect = filterState.isActive && filterState.matchingPointIds.has(p.id);
+      const isPtDiagnostic = !filterState.isActive && diagnosticPtSet.has(p.id);
+      const isPtDimmed =
+        filterState.isActive &&
+        !isPtFilterDirect &&
+        !matchingEntityPointIds.has(p.id) &&
+        !isPtSel;
+      const isFixed =
+        p.fixed ||
+        Object.values(doc.constraints).some((c) => c.type === 'FIXED' && c.points?.includes(p.id));
+      const pDof = solveResult.pointDof[p.id] ?? 0;
+
+      ctx.save();
+      if (isPtDimmed) ctx.globalAlpha = 0.22;
+
+      if (isPtFilterDirect) {
+        ctx.strokeStyle = 'rgba(124, 58, 237, 0.35)';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, 7.5, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (isPtDiagnostic) {
+        ctx.strokeStyle = 'rgba(217, 119, 6, 0.42)';
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, 7.5, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      if (isFixed) {
+        // Datum anchor diamond
+        ctx.fillStyle = isPtSel
+          ? '#EA580C'
+          : isPtFilterDirect
+            ? '#7C3AED'
+            : dofViewEnabled
+              ? '#16A34A'
+              : '#059669';
+        ctx.beginPath();
+        ctx.moveTo(s.x, s.y - 5);
+        ctx.lineTo(s.x + 5, s.y);
+        ctx.lineTo(s.x, s.y + 5);
+        ctx.lineTo(s.x - 5, s.y);
+        ctx.closePath();
+        ctx.fill();
+      } else if (dofViewEnabled) {
+        const ptColor = pDof === 0 ? '#16A34A' : pDof === 1 ? '#D97706' : '#DC2626';
+        ctx.fillStyle = isPtSel ? '#EA580C' : ptColor;
+        ctx.strokeStyle = isPtFilterDirect ? '#7C3AED' : '#FFFFFF';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, isPtSel || isPtHov || isPtFilterDirect ? 5 : 3.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = isPtSel
+          ? '#EA580C'
+          : isPtFilterDirect
+            ? '#7C3AED'
+            : isPtHov
+              ? '#0284C7'
+              : '#FFFFFF';
+        ctx.strokeStyle = isPtSel ? '#EA580C' : isPtFilterDirect ? '#5B21B6' : '#334155';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, isPtSel || isPtHov || isPtFilterDirect ? 4.5 : 3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // 7. Draw Active Drawing Previews & Snap Indicator
+    const previewPt = activeSnap ? { x: activeSnap.x, y: activeSnap.y } : cursorWorld;
+    const sCur = worldToScreen(previewPt.x, previewPt.y);
+
+    ctx.save();
+    ctx.strokeStyle = '#2563EB';
+    ctx.lineWidth = 1.6;
+    ctx.setLineDash([5, 4]);
+
+    if (tool === 'LINE' && lineStart) {
+      const s0 = worldToScreen(lineStart.x, lineStart.y);
+      ctx.beginPath();
+      ctx.moveTo(s0.x, s0.y);
+      ctx.lineTo(sCur.x, sCur.y);
+      ctx.stroke();
+      const len = dist(lineStart, previewPt);
+      const ang = ((Math.atan2(previewPt.y - lineStart.y, previewPt.x - lineStart.x) * 180) / Math.PI + 360) % 360;
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#1E293B';
+      ctx.font = '500 11px "IBM Plex Mono", monospace';
+      ctx.fillText(`L=${len.toFixed(1)}mm  ${ang.toFixed(1)}°`, sCur.x + 12, sCur.y - 10);
+    } else if (tool === 'RECTANGLE' && rectStart) {
+      const s0 = worldToScreen(rectStart.x, rectStart.y);
+      ctx.strokeRect(
+        Math.min(s0.x, sCur.x),
+        Math.min(s0.y, sCur.y),
+        Math.abs(sCur.x - s0.x),
+        Math.abs(sCur.y - s0.y)
+      );
+      const w = Math.abs(previewPt.x - rectStart.x);
+      const h = Math.abs(previewPt.y - rectStart.y);
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#1E293B';
+      ctx.font = '500 11px "IBM Plex Mono", monospace';
+      ctx.fillText(`${w.toFixed(1)} × ${h.toFixed(1)} mm`, sCur.x + 12, sCur.y - 10);
+    } else if (tool === 'CIRCLE' && circleCenter) {
+      const s0 = worldToScreen(circleCenter.x, circleCenter.y);
+      const rWorld = dist(circleCenter, previewPt);
+      ctx.beginPath();
+      ctx.arc(s0.x, s0.y, Math.max(1, rWorld * camera.scale), 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#1E293B';
+      ctx.font = '500 11px "IBM Plex Mono", monospace';
+      ctx.fillText(`Ø${(rWorld * 2).toFixed(1)} mm`, sCur.x + 12, sCur.y - 10);
+    } else if (tool === 'ARC' && arcDraft) {
+      const s0 = worldToScreen(arcDraft.center.x, arcDraft.center.y);
+      if (!arcDraft.p1) {
+        const rWorld = dist(arcDraft.center, previewPt);
+        ctx.beginPath();
+        ctx.arc(s0.x, s0.y, Math.max(1, rWorld * camera.scale), 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#1E293B';
+        ctx.font = '500 11px "IBM Plex Mono", monospace';
+        ctx.fillText(`起点 R=${rWorld.toFixed(1)} mm`, sCur.x + 12, sCur.y - 10);
+      } else {
+        const rWorld = arcDraft.radius ?? dist(arcDraft.center, arcDraft.p1);
+        const a1 = Math.atan2(-(arcDraft.p1.y - arcDraft.center.y), arcDraft.p1.x - arcDraft.center.x);
+        const a2 = Math.atan2(-(previewPt.y - arcDraft.center.y), previewPt.x - arcDraft.center.x);
+        ctx.beginPath();
+        ctx.arc(s0.x, s0.y, Math.max(1, rWorld * camera.scale), a1, a2, true);
+        ctx.stroke();
+      }
+    }
+
+    // Snap badge ring
+    if (activeSnap && activeSnap.kind !== 'NONE' && tool !== 'SELECT' && tool !== 'PAN') {
+      ctx.setLineDash([]);
+      ctx.strokeStyle = activeSnap.kind === 'ENDPOINT' ? '#059669' : '#2563EB';
+      ctx.lineWidth = 1.8;
+      if (activeSnap.kind === 'ENDPOINT') {
+        ctx.strokeRect(sCur.x - 5, sCur.y - 5, 10, 10);
+      } else {
+        ctx.beginPath();
+        ctx.arc(sCur.x, sCur.y, 5, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+
+    // Smart recommendation geometric proximity preview on canvas (hovered or primary match)
+    if (smartRecs) {
+      const previewRec =
+        smartRecs.recommendations.find((r) => r.id === hoveredSmartRecId) ??
+        (smartRecs.recommendations[0]?.primary ? smartRecs.recommendations[0] : null);
+      if (previewRec) {
+        const isHoveredPreview = hoveredSmartRecId === previewRec.id;
+        ctx.save();
+        if (previewRec.previewPoints && previewRec.previewPoints.length === 2) {
+          const pA = doc.points[previewRec.previewPoints[0]];
+          const pB = doc.points[previewRec.previewPoints[1]];
+          if (pA && pB) {
+            const sA = worldToScreen(pA.x, pA.y);
+            const sB = worldToScreen(pB.x, pB.y);
+            ctx.strokeStyle = isHoveredPreview ? '#2563EB' : 'rgba(37, 99, 235, 0.72)';
+            ctx.lineWidth = isHoveredPreview ? 2 : 1.5;
+            ctx.setLineDash([4, 3]);
+            ctx.beginPath();
+            ctx.moveTo(sA.x, sA.y);
+            ctx.lineTo(sB.x, sB.y);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            for (const sp of [sA, sB]) {
+              ctx.fillStyle = isHoveredPreview
+                ? 'rgba(37, 99, 235, 0.22)'
+                : 'rgba(37, 99, 235, 0.14)';
+              ctx.beginPath();
+              ctx.arc(sp.x, sp.y, isHoveredPreview ? 8 : 6.5, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.strokeStyle = '#2563EB';
+              ctx.lineWidth = 1.5;
+              ctx.stroke();
+            }
+          }
+        } else if (previewRec.previewAnchor) {
+          const sa = worldToScreen(previewRec.previewAnchor.x, previewRec.previewAnchor.y);
+          ctx.fillStyle = isHoveredPreview
+            ? 'rgba(37, 99, 235, 0.20)'
+            : 'rgba(37, 99, 235, 0.12)';
+          ctx.beginPath();
+          ctx.arc(sa.x, sa.y, isHoveredPreview ? 10 : 8, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = '#2563EB';
+          ctx.lineWidth = 1.5;
+          ctx.setLineDash([3, 2]);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = '#2563EB';
+          ctx.beginPath();
+          ctx.arc(sa.x, sa.y, 2.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+    }
+
+    // Boolean Operations visual highlights (hovered contour, Contour A, Contour B, & live result preview)
+    if (tool === 'BOOLEAN') {
+      const traceLoop = (loop: ContourSegment[]) => {
+        if (loop.length === 0) return;
+        const p0 = worldToScreen(segmentStart(loop[0]).x, segmentStart(loop[0]).y);
+        ctx.moveTo(p0.x, p0.y);
+        for (const seg of loop) {
+          if (seg.kind === 'LINE') {
+            const sp2 = worldToScreen(seg.p2.x, seg.p2.y);
+            ctx.lineTo(sp2.x, sp2.y);
+          } else {
+            const sc = worldToScreen(seg.center.x, seg.center.y);
+            const sr = Math.max(1, seg.radius * camera.scale);
+            const a1 = -seg.startAngle;
+            const a2 = seg.ccw ? -(seg.startAngle + seg.sweep) : -(seg.startAngle - seg.sweep);
+            ctx.arc(sc.x, sc.y, sr, a1, a2, seg.ccw);
+          }
+        }
+        ctx.closePath();
+      };
+
+      const drawContourTag = (contour: ClosedContour, tag: string, bg: string) => {
+        const cx = (contour.bounds.minX + contour.bounds.maxX) / 2;
+        const cy = (contour.bounds.minY + contour.bounds.maxY) / 2;
+        const sp = worldToScreen(cx, cy);
+        ctx.save();
+        ctx.fillStyle = bg;
+        ctx.beginPath();
+        ctx.roundRect(sp.x - 11, sp.y - 10, 22, 20, 5);
+        ctx.fill();
+        ctx.fillStyle = '#FFFFFF';
+        ctx.font = '700 11px "IBM Plex Mono", monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(tag, sp.x, sp.y + 0.5);
+        ctx.restore();
+      };
+
+      ctx.save();
+      // Subtle hover tint on hovered closed contour
+      if (
+        hoveredBooleanContour &&
+        hoveredBooleanContour.id !== booleanContourA?.id &&
+        hoveredBooleanContour.id !== booleanContourB?.id
+      ) {
+        ctx.beginPath();
+        traceLoop(hoveredBooleanContour.segments);
+        ctx.fillStyle = 'rgba(37, 99, 235, 0.08)';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(37, 99, 235, 0.65)';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([5, 4]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      const showPreviewOverlay =
+        booleanLivePreview && Boolean(booleanPreview?.ok && booleanPreview.loops.length > 0);
+
+      // Contour A (Primary operand)
+      if (booleanContourA) {
+        ctx.beginPath();
+        traceLoop(booleanContourA.segments);
+        ctx.fillStyle = showPreviewOverlay ? 'rgba(37, 99, 235, 0.05)' : 'rgba(37, 99, 235, 0.14)';
+        ctx.fill();
+        ctx.strokeStyle = showPreviewOverlay ? 'rgba(37, 99, 235, 0.55)' : '#2563EB';
+        ctx.lineWidth = showPreviewOverlay ? 1.5 : 2.4;
+        ctx.setLineDash(showPreviewOverlay ? [4, 4] : []);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        drawContourTag(booleanContourA, 'A', '#2563EB');
+      }
+
+      // Contour B (Secondary operand)
+      const activeB = booleanContourB ?? (booleanLivePreview && booleanPreview ? booleanPreview.targetB : null);
+      if (activeB) {
+        ctx.beginPath();
+        traceLoop(activeB.segments);
+        ctx.fillStyle = showPreviewOverlay ? 'rgba(234, 88, 12, 0.05)' : 'rgba(234, 88, 12, 0.13)';
+        ctx.fill();
+        ctx.strokeStyle = showPreviewOverlay ? 'rgba(234, 88, 12, 0.55)' : '#EA580C';
+        ctx.lineWidth = showPreviewOverlay ? 1.5 : 2.2;
+        ctx.setLineDash(showPreviewOverlay ? [4, 4] : []);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        drawContourTag(activeB, 'B', '#EA580C');
+      }
+
+      // Interactive Live Preview Layer: translucent fill + translucent dashed result outline + dashed bounding frame
+      if (showPreviewOverlay && booleanPreview) {
+        const isLocked = booleanPreview.locked;
+
+        // 1. Translucent dashed bounding preview box around exact resulting geometry
+        if (booleanPreview.metrics) {
+          const { minX, minY, maxX, maxY } = booleanPreview.metrics.bounds;
+          const tl = worldToScreen(minX, maxY);
+          const br = worldToScreen(maxX, minY);
+          const pad = 12;
+          const fx = tl.x - pad;
+          const fy = tl.y - pad;
+          const fw = Math.max(24, br.x - tl.x + pad * 2);
+          const fh = Math.max(24, br.y - tl.y + pad * 2);
+
+          ctx.save();
+          // Soft translucent frame wash
+          ctx.fillStyle = isLocked ? 'rgba(16, 185, 129, 0.04)' : 'rgba(16, 185, 129, 0.025)';
+          ctx.beginPath();
+          ctx.roundRect(fx, fy, fw, fh, 6);
+          ctx.fill();
+
+          // Translucent dashed frame border
+          ctx.strokeStyle = isLocked ? 'rgba(5, 150, 105, 0.56)' : 'rgba(5, 150, 105, 0.42)';
+          ctx.lineWidth = 1.3;
+          ctx.setLineDash([6, 4]);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          // Crisp CAD corner registration brackets on the preview frame
+          const cornerLen = 7;
+          ctx.strokeStyle = isLocked ? 'rgba(5, 150, 105, 0.85)' : 'rgba(5, 150, 105, 0.6)';
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          // Top-left
+          ctx.moveTo(fx, fy + cornerLen);
+          ctx.lineTo(fx, fy);
+          ctx.lineTo(fx + cornerLen, fy);
+          // Top-right
+          ctx.moveTo(fx + fw - cornerLen, fy);
+          ctx.lineTo(fx + fw, fy);
+          ctx.lineTo(fx + fw, fy + cornerLen);
+          // Bottom-left
+          ctx.moveTo(fx, fy + fh - cornerLen);
+          ctx.lineTo(fx, fy + fh);
+          ctx.lineTo(fx + cornerLen, fy + fh);
+          // Bottom-right
+          ctx.moveTo(fx + fw - cornerLen, fy + fh);
+          ctx.lineTo(fx + fw, fy + fh);
+          ctx.lineTo(fx + fw, fy + fh - cornerLen);
+          ctx.stroke();
+
+          // Translucent preview label pill anchored at top-left of preview frame
+          const meta = BOOLEAN_OP_META[booleanOp];
+          const areaStr = Math.round(booleanPreview.metrics.netArea).toLocaleString();
+          const badgeText = isLocked
+            ? `实时预览 · ${meta.label} · ${booleanPreview.metrics.segmentCount}段 · ${areaStr} mm²`
+            : `悬停实时预览 · ${meta.label} · 点击确认 B`;
+          ctx.font = '600 10.5px "IBM Plex Sans", system-ui, sans-serif';
+          const tw = ctx.measureText(badgeText).width + 16;
+          const th = 20;
+          const bx = Math.min(Math.max(fx, 12), Math.max(12, size.width - tw - 12));
+          const by = Math.max(54, fy - th - 6);
+
+          ctx.fillStyle = isLocked ? 'rgba(236, 253, 245, 0.92)' : 'rgba(240, 253, 250, 0.88)';
+          ctx.strokeStyle = isLocked ? 'rgba(16, 185, 129, 0.65)' : 'rgba(16, 185, 129, 0.45)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.roundRect(bx, by, tw, th, 4);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = '#047857';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(badgeText, bx + 8, by + th / 2 + 0.5);
+          ctx.restore();
+        }
+
+        // 2. Translucent merged result fill + outer preview halo + translucent dashed contour outline
+        ctx.beginPath();
+        for (const loop of booleanPreview.loops) {
+          traceLoop(loop);
+        }
+        ctx.fillStyle = isLocked ? 'rgba(16, 185, 129, 0.18)' : 'rgba(16, 185, 129, 0.11)';
+        ctx.fill('evenodd');
+
+        // Outer soft halo so the dashed preview contour stays legible over dark/blue base edges
+        ctx.strokeStyle = isLocked ? 'rgba(16, 185, 129, 0.24)' : 'rgba(16, 185, 129, 0.16)';
+        ctx.lineWidth = 6;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.setLineDash([]);
+        ctx.stroke();
+
+        // Translucent dashed result contour outline
+        ctx.strokeStyle = isLocked ? 'rgba(5, 150, 105, 0.92)' : 'rgba(5, 150, 105, 0.72)';
+        ctx.lineWidth = 2.6;
+        ctx.setLineDash([8, 5]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }, [
+    activeSnap,
+    arcDraft,
+    booleanContourA,
+    booleanContourB,
+    booleanLivePreview,
+    booleanOp,
+    booleanPreview,
+    camera,
+    chamferFirstLine,
+    circleCenter,
+    conflictEntityIds,
+    constraintFilter,
+    cursorWorld,
+    diagnosticEntityIds,
+    diagnosticPointIds,
+    doc,
+    dofViewEnabled,
+    filterState,
+    hoveredBooleanContour,
+    hoveredConstraintId,
+    hoveredEntityId,
+    hoveredPointId,
+    hoveredSmartRecId,
+    lineStart,
+    rectStart,
+    screenToWorld,
+    selectedEntities,
+    selectedPoints,
+    showConstraints,
+    showDimensions,
+    showGrid,
+    size,
+    smartRecs,
+    solveResult,
+    tool,
+    worldToScreen,
+  ]);
+
+  // Mouse handlers
+  const getLocalMouse = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const rect = canvasRef.current!.getBoundingClientRect();
+    return { sx: e.clientX - rect.left, sy: e.clientY - rect.top };
+  };
+
+  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    const { sx, sy } = getLocalMouse(e);
+    const before = screenToWorld(sx, sy);
+    const factor = e.deltaY < 0 ? 1.14 : 1 / 1.14;
+    const nextScale = Math.max(0.35, Math.min(25, camera.scale * factor));
+    const nextCx = before.x - (sx - size.width / 2) / nextScale;
+    const nextCy = before.y + (sy - size.height / 2) / nextScale;
+    setCamera({ cx: nextCx, cy: nextCy, scale: nextScale });
+  };
+
+  const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const { sx, sy } = getLocalMouse(e);
+
+    // Right click cancels current drawing operation
+    if (e.button === 2) {
+      setLineStart(null);
+      setRectStart(null);
+      setCircleCenter(null);
+      setArcDraft(null);
+      return;
+    }
+
+    // Middle click or Pan tool pans viewport
+    if (e.button === 1 || tool === 'PAN') {
+      isPanningRef.current = true;
+      panStartRef.current = { mx: e.clientX, my: e.clientY, cx: camera.cx, cy: camera.cy };
+      return;
+    }
+
+    const rawW = screenToWorld(sx, sy);
+    const snapped = computeSnap(rawW);
+
+    if (tool === 'SELECT') {
+      const hit = hitTest(sx, sy);
+
+      // Clicking a dimension box opens inline value editor right over the canvas!
+      if (hit.dimId) {
+        const c = doc.constraints[hit.dimId];
+        if (c && c.value !== undefined) {
+          const meta = CONSTRAINT_META[c.type];
+          const unit = c.type === 'ANGLE' ? '°' : 'mm';
+          setInlineDim({
+            constraintId: c.id,
+            sx,
+            sy,
+            value: c.value.toFixed(1),
+            label: meta.label,
+            unit,
+          });
+        }
+        return;
+      }
+
+      // Clicking a geometric constraint micro-icon selects all entities/points in that relationship!
+      if (hit.markerBox) {
+        setInlineDim(null);
+        onSelectEntities(hit.markerBox.entities, hit.markerBox.points);
+        return;
+      }
+
+      setInlineDim(null);
+
+      if (hit.pointId) {
+        const nextPts = e.shiftKey
+          ? selectedPoints.includes(hit.pointId)
+            ? selectedPoints.filter((id) => id !== hit.pointId)
+            : [...selectedPoints, hit.pointId]
+          : [hit.pointId];
+        onSelectEntities(e.shiftKey ? selectedEntities : [], nextPts);
+
+        // Begin live parametric dragging of this vertex!
+        const pt = doc.points[hit.pointId];
+        if (pt) {
+          draggingRef.current = {
+            pointIds: [hit.pointId],
+            origPositions: { [hit.pointId]: { x: pt.x, y: pt.y } },
+            startWorld: rawW,
+          };
+        }
+        return;
+      }
+
+      if (hit.entityId) {
+        const nextEnts = e.shiftKey
+          ? selectedEntities.includes(hit.entityId)
+            ? selectedEntities.filter((id) => id !== hit.entityId)
+            : [...selectedEntities, hit.entityId]
+          : [hit.entityId];
+        onSelectEntities(nextEnts, e.shiftKey ? selectedPoints : []);
+
+        // Begin live parametric dragging of whole entity!
+        const ent = doc.entities[hit.entityId];
+        if (ent) {
+          const pids =
+            ent.type === 'LINE'
+              ? [ent.p1, ent.p2]
+              : ent.type === 'CIRCLE'
+                ? [ent.center]
+                : [ent.center, ent.p1, ent.p2];
+          const origPositions: Record<PointId, Vec2> = {};
+          for (const pid of pids) {
+            if (doc.points[pid]) origPositions[pid] = { x: doc.points[pid].x, y: doc.points[pid].y };
+          }
+          draggingRef.current = {
+            pointIds: pids,
+            origPositions,
+            startWorld: rawW,
+          };
+        }
+        return;
+      }
+
+      // Clicked empty space -> clear selection
+      if (!e.shiftKey) {
+        onSelectEntities([], []);
+      }
+      return;
+    }
+
+    if (tool === 'LINE') {
+      if (!lineStart) {
+        setLineStart({ x: snapped.x, y: snapped.y, existingId: snapped.pointId });
+      } else {
+        if (dist(lineStart, snapped) > 1.0) {
+          const endPid = onCreateLine(lineStart, {
+            x: snapped.x,
+            y: snapped.y,
+            existingId: snapped.pointId,
+          });
+          // Chain seamlessly from end point unless closed onto existing vertex
+          if (snapped.pointId) {
+            setLineStart(null);
+          } else {
+            setLineStart({ x: snapped.x, y: snapped.y, existingId: endPid ?? undefined });
+          }
+        }
+      }
+      return;
+    }
+
+    if (tool === 'RECTANGLE') {
+      if (!rectStart) {
+        setRectStart({ x: snapped.x, y: snapped.y });
+      } else {
+        if (Math.abs(snapped.x - rectStart.x) > 2 && Math.abs(snapped.y - rectStart.y) > 2) {
+          onCreateRect(rectStart.x, rectStart.y, snapped.x, snapped.y);
+        }
+        setRectStart(null);
+      }
+      return;
+    }
+
+    if (tool === 'CIRCLE') {
+      if (!circleCenter) {
+        setCircleCenter({ x: snapped.x, y: snapped.y, existingId: snapped.pointId });
+      } else {
+        const r = dist(circleCenter, snapped);
+        if (r > 1.5) {
+          onCreateCircle(circleCenter, r);
+        }
+        setCircleCenter(null);
+      }
+      return;
+    }
+
+    if (tool === 'ARC') {
+      if (!arcDraft) {
+        setArcDraft({ center: { x: snapped.x, y: snapped.y, existingId: snapped.pointId } });
+      } else if (!arcDraft.p1) {
+        const r = dist(arcDraft.center, snapped);
+        if (r > 1.5) {
+          setArcDraft({ ...arcDraft, p1: { x: snapped.x, y: snapped.y }, radius: r });
+        }
+      } else {
+        const r = arcDraft.radius ?? dist(arcDraft.center, arcDraft.p1);
+        const ang2 = Math.atan2(snapped.y - arcDraft.center.y, snapped.x - arcDraft.center.x);
+        const p2OnCircle = {
+          x: arcDraft.center.x + Math.cos(ang2) * r,
+          y: arcDraft.center.y + Math.sin(ang2) * r,
+        };
+        if (dist(arcDraft.p1, p2OnCircle) > 1.5) {
+          onCreateArc(arcDraft.center, arcDraft.p1, p2OnCircle, r);
+        }
+        setArcDraft(null);
+      }
+      return;
+    }
+
+    if (tool === 'CHAMFER' || tool === 'FILLET') {
+      const hit = hitTest(sx, sy);
+      if (hit.entityId && doc.entities[hit.entityId]?.type === 'LINE') {
+        onCornerToolPick(hit.entityId);
+      }
+      return;
+    }
+
+    if (tool === 'BOOLEAN') {
+      const pickContourAt = (): ClosedContour | null => {
+        const hit = hitTest(sx, sy);
+        if (hit.entityId) {
+          const byEdge = findContourByEntity(closedContours, hit.entityId);
+          if (byEdge) return byEdge;
+        }
+        // Also allow clicking anywhere inside a closed contour (preferring smallest enclosing area)
+        const enclosing = closedContours
+          .filter((c) => classifyPointInContour(rawW, c).state === 'INSIDE')
+          .sort((a, b) => a.area - b.area);
+        return enclosing[0] ?? null;
+      };
+
+      const picked = pickContourAt();
+      if (!picked) {
+        setBooleanContourAId(null);
+        setBooleanContourBId(null);
+        return;
+      }
+
+      if (!booleanContourAId || (booleanContourAId && booleanContourBId)) {
+        setBooleanContourAId(picked.id);
+        setBooleanContourBId(null);
+      } else if (picked.id === booleanContourAId) {
+        setBooleanContourAId(null);
+      } else {
+        setBooleanContourBId(picked.id);
+      }
+      return;
+    }
+
+    if (tool === 'DIMENSION') {
+      const hit = hitTest(sx, sy);
+      if (hit.dimId) {
+        const c = doc.constraints[hit.dimId];
+        if (c && c.value !== undefined) {
+          setInlineDim({
+            constraintId: c.id,
+            sx,
+            sy,
+            value: c.value.toFixed(1),
+            label: CONSTRAINT_META[c.type].label,
+            unit: c.type === 'ANGLE' ? '°' : 'mm',
+          });
+        }
+        return;
+      }
+      if (hit.entityId) {
+        onDimensionToolPick(hit.entityId);
+      }
+    }
+  };
+
+  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const { sx, sy } = getLocalMouse(e);
+    const w = screenToWorld(sx, sy);
+    setCursorWorld(w);
+
+    if (isPanningRef.current) {
+      const dx = (e.clientX - panStartRef.current.mx) / camera.scale;
+      const dy = (e.clientY - panStartRef.current.my) / camera.scale;
+      setCamera((prev) => ({
+        ...prev,
+        cx: panStartRef.current.cx - dx,
+        cy: panStartRef.current.cy + dy,
+      }));
+      return;
+    }
+
+    if (draggingRef.current) {
+      const dx = w.x - draggingRef.current.startWorld.x;
+      const dy = w.y - draggingRef.current.startWorld.y;
+      if (Math.hypot(dx, dy) > 0.25) {
+        const targets = draggingRef.current.pointIds.map((pid) => ({
+          pointId: pid,
+          x: draggingRef.current!.origPositions[pid].x + dx,
+          y: draggingRef.current!.origPositions[pid].y + dy,
+        }));
+        onDragPoints(targets, false);
+      }
+      return;
+    }
+
+    if (tool === 'BOOLEAN') {
+      const hit = hitTest(sx, sy);
+      let hoverContour = hit.entityId ? findContourByEntity(closedContours, hit.entityId) : null;
+      if (!hoverContour) {
+        const enclosing = closedContours
+          .filter((c) => classifyPointInContour(w, c).state === 'INSIDE')
+          .sort((a, b) => a.area - b.area);
+        hoverContour = enclosing[0] ?? null;
+      }
+      setHoveredBooleanContourId(hoverContour?.id ?? null);
+      setHoveredEntityId(hit.entityId);
+      setHoveredPointId(null);
+      setActiveSnap(null);
+      return;
+    }
+
+    if (tool === 'SELECT' || tool === 'CHAMFER' || tool === 'FILLET' || tool === 'DIMENSION') {
+      const hit = hitTest(sx, sy);
+      setHoveredEntityId(hit.entityId);
+      setHoveredPointId(hit.pointId);
+      if (hit.markerBox) {
+        onHoverConstraint(hit.markerBox.constraintId);
+        setHoveredMarkerTip({ sx: hit.markerBox.sx, sy: hit.markerBox.sy, text: hit.markerBox.tooltip });
+      } else {
+        if (hoveredMarkerTip) {
+          setHoveredMarkerTip(null);
+          onHoverConstraint(null);
+        }
+      }
+      setActiveSnap(null);
+    } else {
+      setHoveredEntityId(null);
+      setHoveredPointId(null);
+      if (hoveredMarkerTip) {
+        setHoveredMarkerTip(null);
+        onHoverConstraint(null);
+      }
+      setActiveSnap(computeSnap(w));
+    }
+  };
+
+  const handleMouseUp = () => {
+    isPanningRef.current = false;
+    if (draggingRef.current) {
+      draggingRef.current = null;
+      onDragPoints([], true);
+    }
+  };
+
+  const cursorClass =
+    tool === 'PAN'
+      ? 'cursor-grab active:cursor-grabbing'
+      : tool === 'BOOLEAN'
+        ? hoveredBooleanContour
+          ? 'cursor-pointer'
+          : 'cursor-default'
+        : tool === 'SELECT'
+          ? hoveredEntityId || hoveredPointId || hoveredMarkerTip
+            ? 'cursor-pointer'
+            : 'cursor-default'
+          : 'cursor-crosshair';
+
+  const dofCounts = Object.values(solveResult.entityDof).reduce(
+    (acc, info) => {
+      acc[info.level] += 1;
+      return acc;
+    },
+    { FULLY: 0, PARTIAL: 0, HIGH: 0 }
+  );
+
+  const activeGridStep = computeGridStep(camera.scale);
+
+  return (
+    <div
+      ref={containerRef}
+      className="relative flex-1 h-full overflow-hidden bg-slate-50 select-none"
+      data-testid="cad-viewport"
+      data-dof={solveResult.dof}
+      data-dof-view={dofViewEnabled ? 'on' : 'off'}
+      data-grid-visible={showGrid ? 'on' : 'off'}
+      data-constraint-filter={constraintFilter}
+      data-filtered-constraint-count={filterState.matchCount}
+      data-filtered-entity-count={filterState.matchingEntityIds.size}
+      data-diagnostic-entity-count={diagnosticEntityIds.length}
+      data-diagnostic-point-count={diagnosticPointIds.length}
+      data-smart-rec-count={smartRecs?.recommendations.length ?? 0}
+      data-boolean-contours={closedContours.length}
+      data-boolean-ready={booleanContourA && booleanContourB && booleanPreview?.ok ? 'yes' : 'no'}
+      data-boolean-live-preview={booleanLivePreview ? 'on' : 'off'}
+      data-boolean-preview-visible={
+        tool === 'BOOLEAN' && booleanLivePreview && booleanPreview?.ok ? 'yes' : 'no'
+      }
+      data-boolean-preview-mode={
+        tool === 'BOOLEAN' && booleanLivePreview && booleanPreview?.ok
+          ? booleanPreview.locked
+            ? 'locked'
+            : 'hover'
+          : 'none'
+      }
+      data-entity-count={Object.keys(doc.entities).length}
+      data-constraint-count={Object.keys(doc.constraints).length}
+    >
+      {/* Top-of-Canvas DOF View Switch, Constraint Filter Dropdown & Live Legend */}
+      <div
+        className="absolute top-3 left-3 z-20 flex flex-wrap items-center gap-2.5 max-w-[calc(100%-180px)] px-2.5 py-1.5 bg-white/95 backdrop-blur-sm border border-slate-200 rounded-md shadow-xs"
+        data-testid="dof-view-bar"
+      >
+        <button
+          type="button"
+          role="switch"
+          aria-checked={dofViewEnabled}
+          aria-label="切换 DOF 自由度视图"
+          data-testid="dof-view-toggle"
+          onClick={onToggleDofView}
+          className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded"
+        >
+          <Gauge
+            className={`w-3.5 h-3.5 transition-colors ${
+              dofViewEnabled ? 'text-blue-600' : 'text-slate-500'
+            }`}
+          />
+          <span className="whitespace-nowrap">DOF 视图</span>
+          <span
+            aria-hidden="true"
+            className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
+              dofViewEnabled ? 'bg-blue-600' : 'bg-slate-300'
+            }`}
+          >
+            <span
+              className={`inline-block h-3 w-3 transform rounded-full bg-white shadow-xs transition-transform ${
+                dofViewEnabled ? 'translate-x-3.5' : 'translate-x-0.5'
+              }`}
+            />
+          </span>
+        </button>
+
+        <span className="w-px h-3.5 bg-slate-200" aria-hidden="true" />
+
+        {/* Constraint Type Filter Dropdown */}
+        <div className="inline-flex items-center gap-1.5">
+          <Filter
+            className={`w-3.5 h-3.5 shrink-0 ${
+              filterState.isActive ? 'text-violet-600' : 'text-slate-500'
+            }`}
+            aria-hidden="true"
+          />
+          <label
+            htmlFor="constraint-filter-select"
+            className="text-xs font-medium text-slate-700 whitespace-nowrap"
+          >
+            约束过滤
+          </label>
+          <select
+            id="constraint-filter-select"
+            aria-label="约束过滤"
+            data-testid="constraint-filter-select"
+            value={constraintFilter}
+            onChange={(e) => onChangeConstraintFilter(e.target.value as ConstraintFilterValue)}
+            className={`text-xs font-medium rounded border px-2 py-0.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-600 ${
+              filterState.isActive
+                ? 'bg-violet-50 border-violet-300 text-violet-900'
+                : 'bg-slate-50 border-slate-200 text-slate-800 hover:border-slate-300'
+            }`}
+          >
+            <option value="ALL">全部约束 ({filterState.totalConstraints})</option>
+            <optgroup label="几何关系约束">
+              {GEOMETRIC_FILTER_TYPES.map((t) => (
+                <option key={t} value={t}>
+                  {formatConstraintFilterOptionLabel(t, filterState.countsByType[t] ?? 0)}
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label="尺寸驱动约束">
+              {DIMENSIONAL_FILTER_TYPES.map((t) => (
+                <option key={t} value={t}>
+                  {formatConstraintFilterOptionLabel(t, filterState.countsByType[t] ?? 0)}
+                </option>
+              ))}
+            </optgroup>
+          </select>
+
+          {filterState.isActive && (
+            <>
+              <span
+                className={`text-[11px] font-mono tabular-nums whitespace-nowrap ${
+                  filterState.matchCount > 0 ? 'text-violet-700 font-semibold' : 'text-slate-400'
+                }`}
+                data-testid="constraint-filter-count"
+              >
+                命中 {filterState.matchCount} 项
+              </span>
+              <button
+                type="button"
+                onClick={() => onChangeConstraintFilter('ALL')}
+                aria-label="清除约束过滤"
+                data-testid="clear-constraint-filter"
+                title="显示全部约束"
+                className="p-0.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </>
+          )}
+        </div>
+
+        {dofViewEnabled && (
+          <>
+            <span className="w-px h-3.5 bg-slate-200" aria-hidden="true" />
+            <div
+              className="flex items-center gap-3 text-[11px] font-medium text-slate-600 whitespace-nowrap"
+              data-testid="dof-legend"
+            >
+              <span className="inline-flex items-center gap-1">
+                <span className="w-2 h-2 rounded-full bg-green-600" aria-hidden="true" />
+                完全约束
+                <span className="font-mono tabular-nums text-slate-900">{dofCounts.FULLY}</span>
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="w-2 h-2 rounded-full bg-amber-600" aria-hidden="true" />
+                部分约束
+                <span className="font-mono tabular-nums text-slate-900">{dofCounts.PARTIAL}</span>
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="w-2 h-2 rounded-full bg-red-600" aria-hidden="true" />
+                自由度高
+                <span className="font-mono tabular-nums text-slate-900">{dofCounts.HIGH}</span>
+              </span>
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* Top-Right Grid Background Toggle Switch */}
+      <div
+        className="absolute top-3 right-3 z-20 flex items-center px-2.5 py-1.5 bg-white/95 backdrop-blur-sm border border-slate-200 rounded-md shadow-xs"
+        data-testid="grid-toggle-bar"
+      >
+        <button
+          type="button"
+          role="switch"
+          aria-checked={showGrid}
+          aria-label="切换网格背景显示"
+          data-testid="grid-toggle"
+          onClick={() => setShowGrid((v) => !v)}
+          className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded"
+        >
+          <Grid3X3
+            className={`w-3.5 h-3.5 transition-colors ${
+              showGrid ? 'text-blue-600' : 'text-slate-400'
+            }`}
+          />
+          <span className="whitespace-nowrap">网格</span>
+          {showGrid && (
+            <span
+              className="text-[11px] font-mono tabular-nums text-slate-400 whitespace-nowrap"
+              data-testid="grid-step-label"
+            >
+              {activeGridStep.minorStep}mm
+            </span>
+          )}
+          <span
+            aria-hidden="true"
+            className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
+              showGrid ? 'bg-blue-600' : 'bg-slate-300'
+            }`}
+          >
+            <span
+              className={`inline-block h-3 w-3 transform rounded-full bg-white shadow-xs transition-transform ${
+                showGrid ? 'translate-x-3.5' : 'translate-x-0.5'
+              }`}
+            />
+          </span>
+        </button>
+      </div>
+
+      <canvas
+        ref={canvasRef}
+        style={{ width: size.width, height: size.height }}
+        className={`block ${cursorClass}`}
+        onWheel={handleWheel}
+        onMouseDown={handleMouseDown}
+        onMouseMove={handleMouseMove}
+        onMouseUp={handleMouseUp}
+        onMouseLeave={handleMouseUp}
+        onContextMenu={(e) => e.preventDefault()}
+        data-testid="cad-canvas"
+      />
+
+      {/* Lightweight Floating Tooltip for Hovered Constraint Micro-Icon */}
+      {hoveredMarkerTip && (
+        <div
+          style={{
+            left: Math.min(Math.max(hoveredMarkerTip.sx + 12, 8), size.width - 170),
+            top: Math.max(hoveredMarkerTip.sy - 32, 8),
+          }}
+          className="absolute z-20 pointer-events-none px-2 py-1 rounded bg-slate-900/90 text-white text-[11px] font-medium whitespace-nowrap shadow-sm"
+        >
+          {hoveredMarkerTip.text}
+        </div>
+      )}
+
+      {/* Smart Constraint Recommendation Floating Translucent Mini Toolbar (2 Entities Selected) */}
+      {smartRecs && (() => {
+        const anchorScreen = worldToScreen(smartRecs.anchorWorld.x, smartRecs.anchorWorld.y);
+        const approxHalfW = Math.min(250, Math.max(130, smartRecs.recommendations.length * 48 + 40));
+        const clampedX = Math.min(
+          Math.max(anchorScreen.x, approxHalfW + 14),
+          Math.max(approxHalfW + 14, size.width - approxHalfW - 14)
+        );
+        const preferAbove = anchorScreen.y > 142;
+        const clampedY = preferAbove
+          ? Math.max(62, Math.min(anchorScreen.y - 78, size.height - 118))
+          : Math.min(size.height - 118, Math.max(62, anchorScreen.y + 24));
+
+        const activeRec =
+          smartRecs.recommendations.find((r) => r.id === hoveredSmartRecId) ??
+          smartRecs.recommendations[0];
+
+        return (
+          <div
+            role="toolbar"
+            aria-label="智能约束推荐工具条"
+            data-testid="smart-constraint-toolbar"
+            onMouseDown={(e) => e.stopPropagation()}
+            onMouseLeave={() => setHoveredSmartRecId(null)}
+            style={{
+              left: clampedX,
+              top: clampedY,
+              transform: 'translateX(-50%)',
+            }}
+            className="absolute z-25 w-max bg-white/82 backdrop-blur-md border border-slate-200/90 shadow-lg rounded-lg px-2.5 py-1.5 max-w-[calc(100%-28px)]"
+          >
+            <div className="flex items-center justify-between gap-3 mb-1 text-[10px] leading-none">
+              <span className="inline-flex items-center gap-1 font-semibold text-blue-700 whitespace-nowrap">
+                <Sparkles className="w-3 h-3 shrink-0" />
+                智能约束
+                <span className="font-mono text-slate-500 font-medium">
+                  {smartRecs.entityIds[0]}·{smartRecs.entityIds[1]}
+                </span>
+              </span>
+              {activeRec && (
+                <span
+                  className="text-slate-600 font-medium truncate max-w-[180px]"
+                  data-testid="smart-rec-reason"
+                >
+                  {activeRec.reason}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1 flex-nowrap overflow-x-auto">
+              {smartRecs.recommendations.map((rec) => (
+                <button
+                  key={rec.id}
+                  type="button"
+                  data-testid={`smart-rec-${rec.type}`}
+                  data-recommended={rec.primary ? 'primary' : rec.recommended ? 'true' : 'false'}
+                  aria-label={`施加${rec.label}约束（${rec.reason}）`}
+                  title={`${rec.label}：${rec.reason}`}
+                  onMouseEnter={() => setHoveredSmartRecId(rec.id)}
+                  onFocus={() => setHoveredSmartRecId(rec.id)}
+                  onClick={() => {
+                    onApplySmartConstraint(rec.candidate);
+                    setHoveredSmartRecId(null);
+                  }}
+                  className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border transition-all cursor-pointer whitespace-nowrap ${
+                    rec.primary
+                      ? 'bg-blue-600/95 hover:bg-blue-700 text-white border-blue-600 shadow-xs'
+                      : rec.recommended
+                        ? 'bg-blue-50/90 hover:bg-blue-100 text-blue-800 border-blue-300'
+                        : 'bg-white/75 hover:bg-slate-100/90 text-slate-700 border-slate-200/90'
+                  }`}
+                >
+                  <span
+                    className={`font-mono text-[11px] font-semibold ${
+                      rec.primary ? 'text-blue-100' : rec.recommended ? 'text-blue-600' : 'text-slate-500'
+                    }`}
+                  >
+                    {rec.symbol}
+                  </span>
+                  <span>{rec.label}</span>
+                  {rec.primary && (
+                    <span className="text-[9px] font-semibold px-1 py-0.5 rounded bg-white/20 text-white leading-none">
+                      推荐
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Floating Boolean Operations Control Bar (Active when tool === 'BOOLEAN') */}
+      {tool === 'BOOLEAN' && (
+        <div
+          role="toolbar"
+          aria-label="布尔运算工具栏"
+          data-testid="boolean-hud"
+          onMouseDown={(e) => e.stopPropagation()}
+          className="absolute bottom-12 left-1/2 -translate-x-1/2 z-25 w-max max-w-[calc(100%-32px)] bg-white/92 backdrop-blur-md border border-slate-200 shadow-lg rounded-lg px-3 py-2 flex flex-col gap-1.5"
+        >
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-900 whitespace-nowrap">
+              <Combine className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+              <span>布尔运算</span>
+            </div>
+
+            {/* 3-mode operation switcher */}
+            <div
+              className="inline-flex items-center bg-slate-100 p-0.5 rounded-md border border-slate-200/80"
+              role="radiogroup"
+              aria-label="选择布尔运算类型"
+            >
+              {(['UNION', 'INTERSECT', 'SUBTRACT'] as BooleanOpType[]).map((opKey) => {
+                const meta = BOOLEAN_OP_META[opKey];
+                const active = booleanOp === opKey;
+                return (
+                  <button
+                    key={opKey}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    data-testid={`boolean-op-${opKey.toLowerCase()}`}
+                    onClick={() => onChangeBooleanOp(opKey)}
+                    title={meta.shortDesc}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                      active
+                        ? 'bg-blue-600 text-white shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <span className="font-mono text-[11px]">{meta.symbol}</span>
+                    <span>{meta.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Action buttons */}
+            {(booleanContourA || booleanContourB) && (
+              <div className="flex items-center gap-1.5 ml-auto">
+                {booleanContourA && booleanContourB && (
+                  <button
+                    type="button"
+                    data-testid="boolean-swap-btn"
+                    onClick={() => {
+                      setBooleanContourAId(booleanContourB.id);
+                      setBooleanContourBId(booleanContourA.id);
+                    }}
+                    title="交换主轮廓 A 与对象 B（用于切换差集被减对象）"
+                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded border border-slate-200 cursor-pointer whitespace-nowrap"
+                  >
+                    <ArrowLeftRight className="w-3 h-3" />
+                    交换 A/B
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="boolean-reset-btn"
+                  onClick={() => {
+                    setBooleanContourAId(null);
+                    setBooleanContourBId(null);
+                  }}
+                  title="清空已选轮廓"
+                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded border border-slate-200 cursor-pointer whitespace-nowrap"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  重选
+                </button>
+                {booleanContourA && booleanContourB && (
+                  <button
+                    type="button"
+                    data-testid="boolean-execute-btn"
+                    disabled={!booleanPreview?.ok}
+                    onClick={() => {
+                      if (!booleanPreview?.ok) return;
+                      onApplyBoolean(booleanContourA, booleanContourB, booleanOp);
+                      setBooleanContourAId(null);
+                      setBooleanContourBId(null);
+                    }}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded transition-colors whitespace-nowrap ${
+                      booleanPreview?.ok
+                        ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-2xs cursor-pointer'
+                        : 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                    }`}
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    执行{BOOLEAN_OP_META[booleanOp].label}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Operand status & live preview mode feedback */}
+          <div className="flex items-center justify-between gap-3 text-[11px] min-w-0">
+            {!booleanContourA ? (
+              <span className="text-slate-600 truncate" data-testid="boolean-status">
+                {closedContours.length < 2
+                  ? `检测到 ${closedContours.length} 个封闭轮廓（至少需 2 个重叠封闭图形）`
+                  : `已识别 ${closedContours.length} 个封闭轮廓，请点击主轮廓 A`}
+              </span>
+            ) : !booleanContourB ? (
+              <span className="text-slate-700 truncate" data-testid="boolean-status">
+                <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-blue-600 text-white font-mono text-[10px] font-bold mr-1">
+                  A
+                </span>
+                {booleanContourA.label} →{' '}
+                {booleanLivePreview
+                  ? '悬停即可虚线框实时预览，点击确认轮廓 B'
+                  : '请点击第 2 个轮廓 B'}
+              </span>
+            ) : (
+              <span
+                className={`truncate font-medium ${
+                  booleanPreview?.ok ? 'text-emerald-700' : 'text-amber-700'
+                }`}
+                data-testid="boolean-status"
+              >
+                {booleanPreview?.ok
+                  ? booleanLivePreview
+                    ? `实时预览（虚线框）：${booleanContourA.label} ${BOOLEAN_OP_META[booleanOp].symbol} ${booleanContourB.label}`
+                    : `已就绪（实时预览已关闭）：${booleanContourA.label} ${BOOLEAN_OP_META[booleanOp].symbol} ${booleanContourB.label}`
+                  : booleanPreview?.error ?? '所选轮廓无法运算'}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={onToggleBooleanLivePreview}
+              data-testid="boolean-hud-preview-badge"
+              title="点击切换交互式实时预览模式"
+              className={`shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                booleanLivePreview
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100'
+                  : 'bg-slate-50 border-slate-200 text-slate-500 hover:bg-slate-100'
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                className={`w-1.5 h-1.5 rounded-full ${
+                  booleanLivePreview ? 'bg-emerald-500' : 'bg-slate-300'
+                }`}
+              />
+              {booleanLivePreview ? '实时预览：开' : '实时预览：关'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Inline Dimension Value Popover on Canvas */}
+      {inlineDim && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const val = parseFloat(inlineDim.value);
+            if (Number.isFinite(val) && val > 0) {
+              onEditDimensionValue(inlineDim.constraintId, val);
+            }
+            setInlineDim(null);
+          }}
+          style={{
+            left: Math.min(Math.max(inlineDim.sx - 80, 12), size.width - 190),
+            top: Math.min(Math.max(inlineDim.sy - 46, 12), size.height - 60),
+          }}
+          className="absolute z-30 bg-white border border-slate-300 shadow-lg rounded-md px-2.5 py-2 flex items-center gap-1.5"
+        >
+          <span className="text-[11px] font-medium text-slate-600 whitespace-nowrap">
+            {inlineDim.label}
+          </span>
+          <input
+            type="number"
+            step="0.5"
+            autoFocus
+            aria-label="修改驱动尺寸数值"
+            value={inlineDim.value}
+            onChange={(e) => setInlineDim({ ...inlineDim, value: e.target.value })}
+            className="w-20 px-1.5 py-0.5 text-xs font-mono tabular-nums border border-blue-500 rounded text-slate-900 focus:outline-none"
+          />
+          <span className="text-[11px] font-mono text-slate-500">{inlineDim.unit}</span>
+          <button
+            type="submit"
+            className="px-2 py-0.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded cursor-pointer"
+          >
+            确定
+          </button>
+        </form>
+      )}
+
+      {/* Bottom-left Coordinate & Legend Bar */}
+      <div className="absolute bottom-3 left-3 flex items-center gap-3 px-2.5 py-1 bg-white/95 border border-slate-200 rounded text-[11px] font-mono tabular-nums text-slate-600 pointer-events-none">
+        <span>
+          X: <strong className="text-slate-900 font-medium">{cursorWorld.x.toFixed(2)}</strong>
+        </span>
+        <span>
+          Y: <strong className="text-slate-900 font-medium">{cursorWorld.y.toFixed(2)}</strong> mm
+        </span>
+        <span className="text-slate-300">|</span>
+        {dofViewEnabled ? (
+          <>
+            <span className="font-sans text-slate-500">
+              <span className="text-green-600 font-semibold">—</span> 完全(0)
+            </span>
+            <span className="font-sans text-slate-500">
+              <span className="text-amber-600 font-semibold">—</span> 部分
+            </span>
+            <span className="font-sans text-slate-500">
+              <span className="text-red-600 font-semibold">—</span> 高自由度
+            </span>
+          </>
+        ) : (
+          <>
+            <span className="font-sans text-slate-500">
+              <span className="text-slate-900 font-semibold">—</span> 完全约束
+            </span>
+            <span className="font-sans text-slate-500">
+              <span className="text-blue-600 font-semibold">—</span> 欠约束
+            </span>
+          </>
+        )}
+      </div>
+
+      {/* Bottom-right Viewport Controls */}
+      <div className="absolute bottom-3 right-3 flex items-center gap-1 bg-white/95 border border-slate-200 rounded p-1">
+        <button
+          type="button"
+          onClick={() => setSnapEnabled((v) => !v)}
+          aria-label="切换对象捕捉"
+          aria-pressed={snapEnabled}
+          title="开启/关闭端点与网格捕捉"
+          className={`p-1.5 rounded cursor-pointer transition-colors ${
+            snapEnabled ? 'bg-slate-100 text-slate-900' : 'text-slate-400 hover:text-slate-700'
+          }`}
+        >
+          <Crosshair className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={() => setShowConstraints((v) => !v)}
+          aria-label="切换几何约束符号显示"
+          aria-pressed={showConstraints}
+          title="显示/隐藏约束图标"
+          className={`p-1.5 rounded cursor-pointer transition-colors ${
+            showConstraints ? 'bg-slate-100 text-slate-900' : 'text-slate-400 hover:text-slate-700'
+          }`}
+        >
+          <Eye className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={() => setShowDimensions((v) => !v)}
+          aria-label="切换尺寸标注显示"
+          aria-pressed={showDimensions}
+          title="显示/隐藏尺寸标注"
+          className={`p-1.5 rounded cursor-pointer transition-colors ${
+            showDimensions ? 'bg-slate-100 text-slate-900' : 'text-slate-400 hover:text-slate-700'
+          }`}
+        >
+          <Ruler className="w-3.5 h-3.5" />
+        </button>
+        <div className="w-px h-4 bg-slate-200 mx-0.5" />
+        <button
+          type="button"
+          onClick={() => setCamera((c) => ({ ...c, scale: Math.min(25, c.scale * 1.25) }))}
+          aria-label="放大视图"
+          title="放大"
+          className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded cursor-pointer"
+        >
+          <ZoomIn className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={() => setCamera((c) => ({ ...c, scale: Math.max(0.35, c.scale / 1.25) }))}
+          aria-label="缩小视图"
+          title="缩小"
+          className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded cursor-pointer"
+        >
+          <ZoomOut className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={fitToDocument}
+          aria-label="居中适应画布"
+          title="适应视图"
+          className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded cursor-pointer"
+        >
+          <Maximize2 className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    </div>
+  );
+};

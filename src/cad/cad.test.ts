@@ -1,0 +1,1113 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  addCircle,
+  addConstraintRecord,
+  addLine,
+  addPoint,
+  createEmptyDocument,
+  exportDocumentToDXF,
+  scaleDocument,
+} from './document';
+import { dist } from './math';
+import {
+  addParametricRectangle,
+  applyChamfer,
+  applyFillet,
+  tryAddConstraint,
+} from './operations';
+import {
+  checkCandidateConstraint,
+  solveDocument,
+  validateDimensionValueChange,
+} from './solver';
+import { runAutoConstrain } from './autoConstrain';
+import {
+  buildImportedDwgFlange,
+  buildImportedPdfPlate,
+  buildOverConstraintDemo,
+  buildParametricBracket,
+  importDrawingFile,
+  parseDXFContent,
+  parseSVGContent,
+} from './importer';
+import { LineEntity, CircleEntity } from './types';
+
+test('Over-constraint interception: L1⊥L2 and L1∥L3 intercepts redundant L2⊥L3', () => {
+  const doc = buildOverConstraintDemo();
+  const lines = Object.values(doc.entities).filter((e): e is LineEntity => e.type === 'LINE');
+  assert.equal(lines.length, 3);
+  const [, l2, l3] = lines;
+
+  // Attempting to add PERPENDICULAR(L2, L3) MUST be intercepted as REDUNDANT!
+  const check = checkCandidateConstraint(doc, {
+    type: 'PERPENDICULAR',
+    entities: [l2.id, l3.id],
+  });
+
+  assert.equal(check.allowed, false);
+  assert.equal(check.kind, 'REDUNDANT');
+  assert.ok(check.conflictingConstraintIds.length >= 2, 'Should cite the implying constraints');
+  assert.ok(check.reason && check.reason.includes('冗余'), `Unexpected reason: ${check.reason}`);
+});
+
+test('Over-constraint interception: Contradictory constraint (L1∥L3 and L1⊥L3) is blocked', () => {
+  const doc = buildOverConstraintDemo();
+  const lines = Object.values(doc.entities).filter((e): e is LineEntity => e.type === 'LINE');
+  const [l1, , l3] = lines;
+
+  // L1 is already PARALLEL to L3 -> trying to make L1 PERPENDICULAR to L3 is CONTRADICTORY!
+  const check = checkCandidateConstraint(doc, {
+    type: 'PERPENDICULAR',
+    entities: [l1.id, l3.id],
+  });
+
+  assert.equal(check.allowed, false);
+  assert.equal(check.kind, 'CONTRADICTORY');
+});
+
+test('Over-constraint interception: Conflicting duplicate dimension is blocked', () => {
+  const doc = createEmptyDocument('dim-test');
+  const p1 = addPoint(doc, 0, 0, true);
+  const p2 = addPoint(doc, 100, 0);
+  const l1 = addLine(doc, p1, p2);
+  addConstraintRecord(doc, 'HORIZONTAL', [l1.id]);
+  addConstraintRecord(doc, 'DISTANCE', [l1.id], { value: 100 });
+
+  const res = tryAddConstraint(doc, {
+    type: 'DISTANCE',
+    entities: [l1.id],
+    value: 140,
+  });
+  assert.equal(res.check.allowed, false);
+  assert.equal(res.check.kind, 'CONTRADICTORY');
+});
+
+test('Parametric rectangle solves cleanly and dimension edit reshapes accurately', () => {
+  const base = createEmptyDocument('rect-test');
+  const { doc: rectDoc, entityIds } = addParametricRectangle(base, 0, 0, 100, 60);
+  const bottomLine = rectDoc.entities[entityIds[0]] as LineEntity;
+  const rightLine = rectDoc.entities[entityIds[1]] as LineEntity;
+
+  // Ground bottom-left corner and dimension width + height
+  let d = tryAddConstraint(rectDoc, {
+    type: 'FIXED',
+    entities: [],
+    points: [bottomLine.p1],
+    fixedPos: { x: 0, y: 0 },
+  }).doc;
+
+  const wRes = tryAddConstraint(d, { type: 'DISTANCE', entities: [bottomLine.id], value: 100 });
+  assert.equal(wRes.check.allowed, true);
+  d = wRes.doc;
+
+  const hRes = tryAddConstraint(d, { type: 'DISTANCE', entities: [rightLine.id], value: 60 });
+  assert.equal(hRes.check.allowed, true);
+  d = hRes.doc;
+
+  const solved = solveDocument(d);
+  assert.equal(solved.dof, 0, 'Fully constrained rectangle should have 0 DOF');
+  assert.equal(solved.status, 'FULLY_CONSTRAINED');
+
+  // Now trying to constrain top edge length should be intercepted as REDUNDANT!
+  const topLineId = entityIds[2];
+  const topCheck = checkCandidateConstraint(d, {
+    type: 'DISTANCE',
+    entities: [topLineId],
+    value: 100,
+  });
+  assert.equal(topCheck.allowed, false);
+  assert.equal(topCheck.kind, 'REDUNDANT');
+
+  // Now edit bottom width from 100 to 165 -> top edge must follow to 165, height stays 60!
+  const edited = validateDimensionValueChange(d, wRes.addedConstraint!.id, 165);
+  assert.equal(edited.ok, true);
+  const topLine = edited.solvedDoc!.entities[topLineId] as LineEntity;
+  const topLen = dist(edited.solvedDoc!.points[topLine.p1], edited.solvedDoc!.points[topLine.p2]);
+  assert.ok(Math.abs(topLen - 165) < 1e-2, `Expected top length 165, got ${topLen}`);
+});
+
+test('Chamfer (倒角) trims two lines and inserts angled chamfer line', () => {
+  const base = createEmptyDocument('chamfer-test');
+  const { doc: rectDoc, entityIds } = addParametricRectangle(base, 0, 0, 100, 80);
+  const res = applyChamfer(rectDoc, entityIds[0], entityIds[1], 15);
+  assert.equal(res.ok, true);
+  assert.ok(res.newEntityId);
+  const lines = Object.values(res.doc.entities).filter((e) => e.type === 'LINE');
+  assert.equal(lines.length, 5);
+  const chamferLine = res.doc.entities[res.newEntityId!] as LineEntity;
+  const chamferLen = dist(res.doc.points[chamferLine.p1], res.doc.points[chamferLine.p2]);
+  assert.ok(Math.abs(chamferLen - Math.SQRT2 * 15) < 0.2);
+});
+
+test('Fillet (倒圆角) trims two lines and inserts tangent ARC with RADIUS constraint', () => {
+  const base = createEmptyDocument('fillet-test');
+  const { doc: rectDoc, entityIds } = addParametricRectangle(base, 0, 0, 100, 80);
+  const res = applyFillet(rectDoc, entityIds[0], entityIds[1], 12);
+  assert.equal(res.ok, true);
+  assert.ok(res.newEntityId);
+  const arc = res.doc.entities[res.newEntityId!];
+  assert.equal(arc.type, 'ARC');
+  const hasRadius = Object.values(res.doc.constraints).some(
+    (c) => c.type === 'RADIUS' && c.entities.includes(arc.id)
+  );
+  const hasTangent = Object.values(res.doc.constraints).some(
+    (c) => c.type === 'TANGENT' && c.entities.includes(arc.id)
+  );
+  assert.equal(hasRadius, true);
+  assert.equal(hasTangent, true);
+});
+
+test('Auto-Constrain heals imported PDF plate (merges gaps, straightens skew, eliminates DOF)', () => {
+  const rawPdf = buildImportedPdfPlate();
+  assert.equal(Object.keys(rawPdf.constraints).length, 0);
+
+  const { doc: constrained, report } = runAutoConstrain(rawPdf);
+  assert.ok(report.verticesMerged >= 4, `Expected vertex healing, got ${report.verticesMerged}`);
+  assert.ok(report.geometricConstraintsAdded >= 4, 'Should detect H/V/Equal constraints');
+  assert.ok(report.dimensionsAdded >= 3, 'Should add key dimensions');
+  assert.ok(report.dofAfter < report.dofBefore, 'DOF should drop significantly');
+
+  const solved = solveDocument(constrained);
+  assert.equal(solved.converged, true);
+  assert.ok(solved.maxResidual < 0.05);
+});
+
+test('Auto-Constrain converts imported DWG Flange with CONCENTRIC + EQUAL bolt holes', () => {
+  const rawFlange = buildImportedDwgFlange();
+  const { doc: constrained, report } = runAutoConstrain(rawFlange);
+
+  const hasConcentric = Object.values(constrained.constraints).some(
+    (c) => c.type === 'CONCENTRIC'
+  );
+  const equalConstraints = Object.values(constrained.constraints).filter(
+    (c) => c.type === 'EQUAL'
+  );
+  assert.equal(hasConcentric, true, 'Should detect concentric outer & inner bore');
+  assert.ok(equalConstraints.length >= 3, '4 bolt holes should share 3 EQUAL constraints');
+  assert.equal(report.dofAfter, 0, 'Flange should become fully constrained (DOF = 0)');
+});
+
+test('DXF roundtrip export/import and SVG import work accurately', () => {
+  const bracket = buildParametricBracket();
+  const dxf = exportDocumentToDXF(bracket);
+  const parsed = parseDXFContent(dxf, 'roundtrip.dxf');
+  assert.equal(
+    Object.keys(parsed.entities).length,
+    Object.keys(bracket.entities).length,
+    'DXF roundtrip should preserve all entities'
+  );
+
+  const svg = `<svg><rect x="10" y="10" width="80" height="50"/><circle cx="50" cy="35" r="10"/></svg>`;
+  const svgDoc = parseSVGContent(svg, 'part.svg');
+  assert.equal(Object.keys(svgDoc.entities).length, 5);
+
+  const scaled = scaleDocument(svgDoc, 2.0);
+  const circle = Object.values(scaled.entities).find((e): e is CircleEntity => e.type === 'CIRCLE')!;
+  assert.ok(Math.abs(circle.radius - 20) < 1e-6);
+});
+
+import { resolveKeyboardShortcut } from './shortcuts';
+
+test('Keyboard shortcuts trigger geometric constraints (C, P, V, T, H, E) and fallback to tools when unselected', () => {
+  const doc = createEmptyDocument('shortcut-test');
+  const p1 = addPoint(doc, 0, 0);
+  const p2 = addPoint(doc, 50, 0);
+  const p3 = addPoint(doc, 10, 30);
+  const p4 = addPoint(doc, 60, 40);
+  const l1 = addLine(doc, p1, p2);
+  const l2 = addLine(doc, p3, p4);
+  const c1 = addCircle(doc, addPoint(doc, 80, 20), 15);
+  const c2 = addCircle(doc, addPoint(doc, 120, 20), 15);
+
+  // C: COINCIDENT when 2 points selected, CIRCLE tool otherwise
+  assert.deepEqual(resolveKeyboardShortcut('c', doc, [], [p1, p3]), {
+    kind: 'CONSTRAINT',
+    constraint: 'COINCIDENT',
+  });
+  assert.deepEqual(resolveKeyboardShortcut('c', doc, [], []), {
+    kind: 'TOOL',
+    tool: 'CIRCLE',
+  });
+
+  // P: PARALLEL when 2 lines selected, HINT otherwise
+  assert.deepEqual(resolveKeyboardShortcut('p', doc, [l1.id, l2.id], []), {
+    kind: 'CONSTRAINT',
+    constraint: 'PARALLEL',
+  });
+  assert.equal(resolveKeyboardShortcut('p', doc, [l1.id], []).kind, 'HINT');
+
+  // V: PERPENDICULAR when 2 lines selected, VERTICAL when 1 line selected, SELECT tool otherwise
+  assert.deepEqual(resolveKeyboardShortcut('v', doc, [l1.id, l2.id], []), {
+    kind: 'CONSTRAINT',
+    constraint: 'PERPENDICULAR',
+  });
+  assert.deepEqual(resolveKeyboardShortcut('v', doc, [l1.id], []), {
+    kind: 'CONSTRAINT',
+    constraint: 'VERTICAL',
+  });
+  assert.deepEqual(resolveKeyboardShortcut('v', doc, [], []), {
+    kind: 'TOOL',
+    tool: 'SELECT',
+  });
+
+  // T: TANGENT when line + circle or 2 circles selected
+  assert.deepEqual(resolveKeyboardShortcut('t', doc, [l1.id, c1.id], []), {
+    kind: 'CONSTRAINT',
+    constraint: 'TANGENT',
+  });
+  assert.deepEqual(resolveKeyboardShortcut('t', doc, [c1.id, c2.id], []), {
+    kind: 'CONSTRAINT',
+    constraint: 'TANGENT',
+  });
+
+  // H: HORIZONTAL when 1 line selected, PAN tool otherwise
+  assert.deepEqual(resolveKeyboardShortcut('h', doc, [l1.id], []), {
+    kind: 'CONSTRAINT',
+    constraint: 'HORIZONTAL',
+  });
+  assert.deepEqual(resolveKeyboardShortcut('h', doc, [], []), {
+    kind: 'TOOL',
+    tool: 'PAN',
+  });
+
+  // E: EQUAL, G: COLLINEAR, O: CONCENTRIC, X: FIXED
+  assert.deepEqual(resolveKeyboardShortcut('e', doc, [c1.id, c2.id], []), {
+    kind: 'CONSTRAINT',
+    constraint: 'EQUAL',
+  });
+  assert.deepEqual(resolveKeyboardShortcut('g', doc, [l1.id, l2.id], []), {
+    kind: 'CONSTRAINT',
+    constraint: 'COLLINEAR',
+  });
+  assert.deepEqual(resolveKeyboardShortcut('o', doc, [c1.id, c2.id], []), {
+    kind: 'CONSTRAINT',
+    constraint: 'CONCENTRIC',
+  });
+  assert.deepEqual(resolveKeyboardShortcut('x', doc, [], [p1]), {
+    kind: 'CONSTRAINT',
+    constraint: 'FIXED',
+  });
+});
+
+import { computeConstraintMarkers } from './constraintMarkers';
+
+test('Constraint markers anchor at exact geometric points (coincident, concentric, tangent, perpendicular, paired parallel)', () => {
+  const doc = createEmptyDocument('marker-test');
+  const p1 = addPoint(doc, 0, 0);
+  const p2 = addPoint(doc, 100, 0);
+  const p3 = addPoint(doc, 0, 0);
+  const p4 = addPoint(doc, 0, 80);
+  const p5 = addPoint(doc, 20, 40);
+  const p6 = addPoint(doc, 120, 40);
+  const l1 = addLine(doc, p1, p2);
+  const l2 = addLine(doc, p3, p4);
+  const l3 = addLine(doc, p5, p6);
+  const c1 = addCircle(doc, addPoint(doc, 50, 20), 20);
+  const c2 = addCircle(doc, addPoint(doc, 50, 20), 10);
+
+  addConstraintRecord(doc, 'COINCIDENT', [], { points: [p1, p3] });
+  addConstraintRecord(doc, 'PERPENDICULAR', [l1.id, l2.id]);
+  addConstraintRecord(doc, 'PARALLEL', [l1.id, l3.id]);
+  addConstraintRecord(doc, 'CONCENTRIC', [c1.id, c2.id]);
+  addConstraintRecord(doc, 'TANGENT', [l1.id, c1.id]);
+
+  const markers = computeConstraintMarkers(doc);
+
+  // COINCIDENT anchored at (0, 0)
+  const coinc = markers.find((m) => m.type === 'COINCIDENT');
+  assert.ok(coinc, 'Should produce COINCIDENT marker');
+  assert.ok(Math.abs(coinc!.x) < 1e-6 && Math.abs(coinc!.y) < 1e-6);
+
+  // PERPENDICULAR at shared intersection (0, 0)
+  const perp = markers.find((m) => m.type === 'PERPENDICULAR');
+  assert.ok(perp, 'Should produce PERPENDICULAR marker');
+  assert.ok(Math.abs(perp!.x) < 1e-6 && Math.abs(perp!.y) < 1e-6);
+
+  // PARALLEL produces paired markers on BOTH l1 and l3
+  const parMarkers = markers.filter((m) => m.type === 'PARALLEL');
+  assert.equal(parMarkers.length, 2, 'PARALLEL should emit paired markers on both lines');
+
+  // CONCENTRIC anchored at exact center (50, 20)
+  const conc = markers.find((m) => m.type === 'CONCENTRIC');
+  assert.ok(conc, 'Should produce CONCENTRIC marker');
+  assert.ok(Math.abs(conc!.x - 50) < 1e-6 && Math.abs(conc!.y - 20) < 1e-6);
+
+  // TANGENT between horizontal y=0 line and circle centered at (50, 20) r=20 -> exact contact point (50, 0)!
+  const tan = markers.find((m) => m.type === 'TANGENT');
+  assert.ok(tan, 'Should produce TANGENT marker');
+  assert.ok(Math.abs(tan!.x - 50) < 1e-6 && Math.abs(tan!.y - 0) < 1e-6);
+});
+
+test('Per-entity & per-point DOF analysis classifies FULLY (0), PARTIAL, and HIGH DOF accurately', () => {
+  const doc = createEmptyDocument('dof-view-test');
+
+  // Fully constrained line L1: P1 fixed, HORIZONTAL, LENGTH=100 -> 0 DOF (FULLY)
+  const p1 = addPoint(doc, 0, 0, true);
+  const p2 = addPoint(doc, 100, 0);
+  const l1 = addLine(doc, p1, p2);
+  addConstraintRecord(doc, 'FIXED', [], { points: [p1], fixedPos: { x: 0, y: 0 } });
+  addConstraintRecord(doc, 'HORIZONTAL', [l1.id]);
+  addConstraintRecord(doc, 'DISTANCE', [l1.id], { value: 100 });
+
+  // Partially constrained line L2: P3 fixed, VERTICAL (length free) -> 1 DOF (PARTIAL)
+  const p3 = addPoint(doc, 0, 30, true);
+  const p4 = addPoint(doc, 0, 90);
+  const l2 = addLine(doc, p3, p4);
+  addConstraintRecord(doc, 'FIXED', [], { points: [p3], fixedPos: { x: 0, y: 30 } });
+  addConstraintRecord(doc, 'VERTICAL', [l2.id]);
+
+  // Completely free line L3 -> 4 DOF (HIGH)
+  const p5 = addPoint(doc, 40, 40);
+  const p6 = addPoint(doc, 110, 60);
+  const l3 = addLine(doc, p5, p6);
+
+  // Circle C1 with fixed center only -> 1 DOF (radius free, PARTIAL)
+  const pc1 = addPoint(doc, 80, 20, true);
+  const c1 = addCircle(doc, pc1, 15);
+  addConstraintRecord(doc, 'FIXED', [], { points: [pc1], fixedPos: { x: 80, y: 20 } });
+
+  // Completely free circle C2 -> 3 DOF (HIGH)
+  const pc2 = addPoint(doc, 150, 20);
+  const c2 = addCircle(doc, pc2, 12);
+
+  const res = solveDocument(doc);
+
+  assert.equal(res.entityDof[l1.id].remaining, 0);
+  assert.equal(res.entityDof[l1.id].level, 'FULLY');
+  assert.equal(res.pointDof[p2], 0);
+
+  assert.equal(res.entityDof[l2.id].remaining, 1);
+  assert.equal(res.entityDof[l2.id].level, 'PARTIAL');
+  assert.equal(res.pointDof[p4], 1);
+
+  assert.equal(res.entityDof[l3.id].remaining, 4);
+  assert.equal(res.entityDof[l3.id].level, 'HIGH');
+  assert.equal(res.pointDof[p5], 2);
+
+  assert.equal(res.entityDof[c1.id].remaining, 1);
+  assert.equal(res.entityDof[c1.id].level, 'PARTIAL');
+
+  assert.equal(res.entityDof[c2.id].remaining, 3);
+  assert.equal(res.entityDof[c2.id].level, 'HIGH');
+});
+
+import {
+  AUTOSAVE_STORAGE_KEY,
+  clearAutosaveStorage,
+  loadDocumentFromStorage,
+  parseAutosavePayload,
+  saveDocumentToStorage,
+  StorageLike,
+} from './storage';
+
+test('Autosave localStorage round-trips CadDocument faithfully and rejects corrupted payloads', () => {
+  const store = new Map<string, string>();
+  const mockStorage: StorageLike = {
+    getItem: (k) => store.get(k) ?? null,
+    setItem: (k, v) => {
+      store.set(k, v);
+    },
+    removeItem: (k) => {
+      store.delete(k);
+    },
+  };
+
+  const doc = createEmptyDocument('autosave-part');
+  const p1 = addPoint(doc, 10, 20, true);
+  const p2 = addPoint(doc, 110, 20);
+  const l1 = addLine(doc, p1, p2);
+  addConstraintRecord(doc, 'HORIZONTAL', [l1.id]);
+  addConstraintRecord(doc, 'DISTANCE', [l1.id], { value: 100 });
+
+  const saveRes = saveDocumentToStorage(doc, 'bracket', mockStorage, 1700000000000);
+  assert.equal(saveRes.ok, true);
+  assert.ok(store.has(AUTOSAVE_STORAGE_KEY));
+
+  const restored = loadDocumentFromStorage(mockStorage);
+  assert.ok(restored, 'Should restore valid saved payload');
+  assert.equal(restored!.activePresetId, 'bracket');
+  assert.equal(restored!.savedAt, 1700000000000);
+  assert.deepEqual(restored!.doc, doc);
+
+  // Corrupted JSON or invalid schema version should safely return null
+  assert.equal(parseAutosavePayload('{invalid-json'), null);
+  assert.equal(
+    parseAutosavePayload(JSON.stringify({ version: 999, savedAt: 1, activePresetId: null, doc })),
+    null
+  );
+
+  // Entity referencing a missing point should be rejected
+  const brokenDoc = {
+    ...doc,
+    entities: {
+      ...doc.entities,
+      L99: { id: 'L99', handle: 'E099', type: 'LINE', layer: '0', p1: 'MISSING', p2 },
+    },
+  };
+  assert.equal(
+    parseAutosavePayload(
+      JSON.stringify({ version: 1, savedAt: 1, activePresetId: null, doc: brokenDoc })
+    ),
+    null
+  );
+
+  clearAutosaveStorage(mockStorage);
+  assert.equal(loadDocumentFromStorage(mockStorage), null);
+});
+
+test('Left-rail tool shortcuts (V/H/L/R/C/A/K/F/D) switch tools immediately from drawing modes even with an auto-selected entity', () => {
+  const doc = createEmptyDocument('tool-shortcut-test');
+  const p1 = addPoint(doc, 0, 0);
+  const p2 = addPoint(doc, 80, 0);
+  const l1 = addLine(doc, p1, p2);
+
+  // Right after drawing a line in LINE mode, l1 is auto-selected:
+  // pressing V or H must switch to SELECT / PAN instead of applying VERTICAL / HORIZONTAL!
+  assert.deepEqual(resolveKeyboardShortcut('v', doc, [l1.id], [], 'LINE'), {
+    kind: 'TOOL',
+    tool: 'SELECT',
+  });
+  assert.deepEqual(resolveKeyboardShortcut('h', doc, [l1.id], [], 'LINE'), {
+    kind: 'TOOL',
+    tool: 'PAN',
+  });
+  assert.deepEqual(resolveKeyboardShortcut('r', doc, [l1.id], [], 'LINE'), {
+    kind: 'TOOL',
+    tool: 'RECTANGLE',
+  });
+  assert.deepEqual(resolveKeyboardShortcut('c', doc, [l1.id], [p1, p2], 'LINE'), {
+    kind: 'TOOL',
+    tool: 'CIRCLE',
+  });
+  assert.deepEqual(resolveKeyboardShortcut('a', doc, [l1.id], [], 'PAN'), {
+    kind: 'TOOL',
+    tool: 'ARC',
+  });
+  assert.deepEqual(resolveKeyboardShortcut('k', doc, [l1.id], [], 'LINE'), {
+    kind: 'TOOL',
+    tool: 'CHAMFER',
+  });
+  assert.deepEqual(resolveKeyboardShortcut('f', doc, [l1.id], [], 'LINE'), {
+    kind: 'TOOL',
+    tool: 'FILLET',
+  });
+  assert.deepEqual(resolveKeyboardShortcut('d', doc, [l1.id], [], 'LINE'), {
+    kind: 'TOOL',
+    tool: 'DIMENSION',
+  });
+  assert.deepEqual(resolveKeyboardShortcut('l', doc, [l1.id], [], 'SELECT'), {
+    kind: 'TOOL',
+    tool: 'LINE',
+  });
+});
+
+import {
+  buildEngineeringArchiveReport,
+  exportArchiveToCSV,
+  exportArchiveToHTML,
+  exportArchiveToJSON,
+  exportArchiveToMarkdown,
+  sanitizeArchiveFilename,
+} from './archiveExport';
+
+test('Engineering archive report generates entity dimension variable table and parametric constraint checklist', () => {
+  const bracket = buildParametricBracket();
+  const solved = solveDocument(bracket);
+  const report = buildEngineeringArchiveReport(bracket, solved, '2026-11-26 12:00:00');
+
+  assert.equal(report.metadata.documentName, bracket.name);
+  assert.equal(report.metadata.entityCount, Object.keys(bracket.entities).length);
+  assert.equal(
+    report.metadata.dimensionalConstraintCount + report.metadata.geometricConstraintCount,
+    Object.keys(bracket.constraints).length
+  );
+  assert.equal(report.entityDimensions.length, Object.keys(bracket.entities).length);
+  assert.equal(report.constraints.length, Object.keys(bracket.constraints).length);
+
+  // Every line gets L_<id>, circle gets Ø_<id>, arc gets R_<id>
+  for (const row of report.entityDimensions) {
+    if (row.entityType === 'LINE') {
+      assert.equal(row.varCode, `L_${row.entityId}`);
+      assert.equal(row.primaryDimLabel, '长度 L');
+      assert.ok(row.value > 0);
+    } else if (row.entityType === 'CIRCLE') {
+      assert.equal(row.varCode, `Ø_${row.entityId}`);
+      assert.equal(row.primaryDimLabel, '直径 Ø');
+      assert.ok(row.value > 0);
+    } else {
+      assert.equal(row.varCode, `R_${row.entityId}`);
+      assert.equal(row.primaryDimLabel, '半径 R');
+      assert.ok(row.value > 0);
+    }
+  }
+
+  // Dimensional constraints receive variable codes (D1, Ø1, R1, etc.) and actual measured values
+  const dimRows = report.constraints.filter((c) => c.category === '尺寸驱动');
+  assert.ok(dimRows.length >= 3, 'Bracket should have multiple driving dimensions');
+  for (const r of dimRows) {
+    assert.notEqual(r.varCode, '—');
+    assert.notEqual(r.actualValue, '—');
+  }
+
+  // CSV export includes UTF-8 BOM and both section headers
+  const csv = exportArchiveToCSV(report);
+  assert.ok(csv.startsWith('\uFEFF'), 'CSV should start with UTF-8 BOM for Excel compatibility');
+  assert.ok(csv.includes('【表一：各图元尺寸变量表】'));
+  assert.ok(csv.includes('【表二：参数化约束清单】'));
+  assert.ok(csv.includes('L_L1'));
+
+  // Markdown export includes structured Markdown tables
+  const md = exportArchiveToMarkdown(report);
+  assert.ok(md.includes('## 表一：图元尺寸变量表'));
+  assert.ok(md.includes('## 表二：参数化约束清单'));
+  assert.ok(md.includes('`L_L1`'));
+
+  // HTML export escapes unsafe characters and embeds both tables
+  const unsafeDoc = createEmptyDocument('支架 <A&B>');
+  const emptySolved = solveDocument(unsafeDoc);
+  const emptyReport = buildEngineeringArchiveReport(unsafeDoc, emptySolved, '2026-11-26 12:00:00');
+  const html = exportArchiveToHTML(emptyReport);
+  assert.ok(html.includes('支架 &lt;A&amp;B&gt;'), 'HTML export must escape document name');
+  assert.ok(html.includes('当前草图暂无图元'));
+
+  // JSON export round-trips cleanly
+  const parsedJson = JSON.parse(exportArchiveToJSON(report));
+  assert.equal(parsedJson.entityDimensions.length, report.entityDimensions.length);
+  assert.equal(parsedJson.constraints.length, report.constraints.length);
+
+  // Ensure no "-0.0" artifacts appear in secondary parameters
+  for (const row of report.entityDimensions) {
+    assert.equal(row.secondaryParams.includes('-0.0'), false, `Unexpected -0.0 in ${row.secondaryParams}`);
+  }
+
+  // Filename sanitization collapses repeated separators cleanly
+  assert.equal(
+    sanitizeArchiveFilename('L型支架 / v1）', '工程归档清单', 'csv'),
+    'L型支架_v1_工程归档清单.csv'
+  );
+});
+
+import {
+  computeConstraintFilterState,
+  isConstraintVisibleUnderFilter,
+} from './constraintFilter';
+
+test('Constraint filter isolates specific constraint types (TANGENT, HORIZONTAL, FIXED) and resolves owning entities', () => {
+  // 1. Filleted rectangle has exactly 2 TANGENT constraints on the fillet arc + 2 trimmed lines
+  const base = createEmptyDocument('filter-fillet-test');
+  const { doc: rectDoc, entityIds } = addParametricRectangle(base, 0, 0, 100, 80);
+  const filletRes = applyFillet(rectDoc, entityIds[0], entityIds[1], 12);
+  assert.equal(filletRes.ok, true);
+  const fDoc = filletRes.doc;
+
+  const tanState = computeConstraintFilterState(fDoc, 'TANGENT');
+  assert.equal(tanState.isActive, true);
+  assert.equal(tanState.matchCount, 2);
+  assert.equal(tanState.countsByType.TANGENT, 2);
+  assert.equal(tanState.matchingEntityIds.has(filletRes.newEntityId!), true);
+  assert.equal(tanState.matchingEntityIds.has(entityIds[0]), true);
+  assert.equal(tanState.matchingEntityIds.has(entityIds[1]), true);
+  assert.equal(tanState.matchingEntityIds.has(entityIds[2]), false);
+
+  for (const c of Object.values(fDoc.constraints)) {
+    assert.equal(isConstraintVisibleUnderFilter(c, 'TANGENT'), c.type === 'TANGENT');
+  }
+
+  // 2. Bracket horizontal & fixed filter checks
+  const bracket = buildParametricBracket();
+  const hState = computeConstraintFilterState(bracket, 'HORIZONTAL');
+  assert.equal(hState.matchCount, 3);
+  assert.equal(hState.matchingEntityIds.size, 3);
+
+  const fixedState = computeConstraintFilterState(bracket, 'FIXED');
+  assert.equal(fixedState.matchCount, 1);
+  assert.equal(fixedState.matchingPointIds.size, 1);
+  // Fixed vertex P1 anchors L1 and L7, so both lines are highlighted
+  assert.ok(fixedState.matchingEntityIds.size >= 2);
+
+  // 3. Unmatched constraint type returns 0 matches cleanly
+  const noneState = computeConstraintFilterState(bracket, 'TANGENT');
+  assert.equal(noneState.isActive, true);
+  assert.equal(noneState.matchCount, 0);
+  assert.equal(noneState.matchingEntityIds.size, 0);
+
+  // 4. ALL filter is inactive and includes all constraints
+  const allState = computeConstraintFilterState(bracket, 'ALL');
+  assert.equal(allState.isActive, false);
+  assert.equal(allState.matchCount, Object.keys(bracket.constraints).length);
+});
+
+import { diagnoseUnderConstrainedDof } from './dofDiagnosis';
+
+test('DOF diagnosis detects fully constrained state, missing datum anchor, and specific missing entity constraints', () => {
+  // 1. Fully constrained bracket -> 0 issues
+  const bracket = buildParametricBracket();
+  const bracketSolved = solveDocument(bracket);
+  const fullReport = diagnoseUnderConstrainedDof(bracket, bracketSolved);
+  assert.equal(fullReport.status, 'FULLY_CONSTRAINED');
+  assert.equal(fullReport.totalDof, 0);
+  assert.equal(fullReport.issues.length, 0);
+  assert.equal(fullReport.highlightedEntityIds.length, 0);
+
+  // 2. Single unanchored nearly-horizontal line -> detects DATUM_MISSING + HORIZONTAL + DISTANCE hints
+  const freeDoc = createEmptyDocument('free-line-diag');
+  const p1 = addPoint(freeDoc, 0, 0);
+  const p2 = addPoint(freeDoc, 80, 2);
+  const l1 = addLine(freeDoc, p1, p2);
+  const freeSolved = solveDocument(freeDoc);
+  const freeReport = diagnoseUnderConstrainedDof(freeDoc, freeSolved);
+
+  assert.equal(freeReport.status, 'UNDER_CONSTRAINED');
+  assert.equal(freeReport.totalDof, 4);
+  assert.ok(freeReport.issues.some((i) => i.kind === 'DATUM_MISSING'));
+  const lineIssue = freeReport.issues.find((i) => i.entityId === l1.id);
+  assert.ok(lineIssue, 'Should diagnose free line L1');
+  assert.ok(lineIssue!.missingHints.some((h) => h.type === 'HORIZONTAL'));
+  assert.ok(lineIssue!.missingHints.some((h) => h.type === 'DISTANCE'));
+  assert.ok(freeReport.highlightedEntityIds.includes(l1.id));
+
+  // 3. Circle with fixed center only -> no DATUM_MISSING, only missing DIAMETER
+  const cDoc = createEmptyDocument('circle-diag');
+  const pc = addPoint(cDoc, 20, 20, true);
+  const c1 = addCircle(cDoc, pc, 18);
+  addConstraintRecord(cDoc, 'FIXED', [], { points: [pc], fixedPos: { x: 20, y: 20 } });
+  const cSolved = solveDocument(cDoc);
+  const cReport = diagnoseUnderConstrainedDof(cDoc, cSolved);
+
+  assert.equal(cReport.status, 'UNDER_CONSTRAINED');
+  assert.equal(cReport.totalDof, 1);
+  assert.equal(cReport.issues.some((i) => i.kind === 'DATUM_MISSING'), false);
+  const cIssue = cReport.issues.find((i) => i.entityId === c1.id);
+  assert.ok(cIssue);
+  assert.ok(cIssue!.missingHints.some((h) => h.type === 'DIAMETER'));
+
+  // 4. Imported DWG Flange (unconstrained) -> detects datum + concentric/equal + diameter hints
+  const flange = buildImportedDwgFlange();
+  const flangeSolved = solveDocument(flange);
+  const flangeReport = diagnoseUnderConstrainedDof(flange, flangeSolved);
+  assert.equal(flangeReport.status, 'UNDER_CONSTRAINED');
+  assert.ok(flangeReport.highlightedEntityIds.length === Object.keys(flange.entities).length);
+  assert.ok(
+    flangeReport.issues.some((i) => i.missingHints.some((h) => h.type === 'CONCENTRIC')),
+    'Should suggest CONCENTRIC on concentric flange circles'
+  );
+  assert.ok(
+    flangeReport.issues.some((i) => i.missingHints.some((h) => h.type === 'EQUAL')),
+    'Should suggest EQUAL on equal bolt holes'
+  );
+});
+
+import { computeSmartRecommendations } from './smartRecommendations';
+
+test('Smart constraint recommendation predicts TANGENT, COINCIDENT, PARALLEL, and CONCENTRIC from proximity and filters redundant ones', () => {
+  // 1. Nearly tangent Line + Circle -> predicts TANGENT as primary
+  const tanDoc = createEmptyDocument('smart-tangent');
+  const pc = addPoint(tanDoc, 0, 0, true);
+  const c1 = addCircle(tanDoc, pc, 25);
+  addConstraintRecord(tanDoc, 'FIXED', [], { points: [pc], fixedPos: { x: 0, y: 0 } });
+  const lp1 = addPoint(tanDoc, -30, 25.8);
+  const lp2 = addPoint(tanDoc, 30, 25.6);
+  const l1 = addLine(tanDoc, lp1, lp2);
+
+  const tanRec = computeSmartRecommendations(tanDoc, [l1.id, c1.id]);
+  assert.ok(tanRec, 'Expected smart recommendations for Line + Circle');
+  assert.equal(tanRec!.recommendations[0].type, 'TANGENT');
+  assert.equal(tanRec!.recommendations[0].primary, true);
+  assert.equal(tanRec!.recommendations[0].recommended, true);
+  assert.ok(tanRec!.recommendations[0].previewAnchor, 'Should include tangent contact preview anchor');
+
+  // 2. Two Lines with nearly touching endpoints (0.8mm gap) -> predicts COINCIDENT with exact endpoints
+  const gapDoc = createEmptyDocument('smart-coincident');
+  const a1 = addPoint(gapDoc, 0, 0);
+  const a2 = addPoint(gapDoc, 40, 0);
+  const b1 = addPoint(gapDoc, 40.6, 0.5);
+  const b2 = addPoint(gapDoc, 65, 35);
+  const la = addLine(gapDoc, a1, a2);
+  const lb = addLine(gapDoc, b1, b2);
+
+  const gapRec = computeSmartRecommendations(gapDoc, [la.id, lb.id]);
+  assert.ok(gapRec);
+  assert.equal(gapRec!.recommendations[0].type, 'COINCIDENT');
+  assert.equal(gapRec!.recommendations[0].primary, true);
+  assert.deepEqual(gapRec!.recommendations[0].candidate.points, [a2, b1]);
+
+  // 3. Two nearly parallel separated Lines -> predicts PARALLEL as primary
+  const parDoc = createEmptyDocument('smart-parallel');
+  const pa1 = addPoint(parDoc, 0, 0);
+  const pa2 = addPoint(parDoc, 60, 0);
+  const pb1 = addPoint(parDoc, 0, 30);
+  const pb2 = addPoint(parDoc, 60, 31.2);
+  const lpA = addLine(parDoc, pa1, pa2);
+  const lpB = addLine(parDoc, pb1, pb2);
+
+  const parRec = computeSmartRecommendations(parDoc, [lpA.id, lpB.id]);
+  assert.ok(parRec);
+  assert.equal(parRec!.recommendations[0].type, 'PARALLEL');
+  assert.equal(parRec!.recommendations[0].primary, true);
+
+  // 4. Imported Flange C1 + C2 -> predicts CONCENTRIC, and applying it removes CONCENTRIC from recommendations
+  const flange = buildImportedDwgFlange();
+  const concentricRec = computeSmartRecommendations(flange, ['C1', 'C2']);
+  assert.ok(concentricRec);
+  assert.equal(concentricRec!.recommendations[0].type, 'CONCENTRIC');
+  assert.equal(concentricRec!.recommendations[0].primary, true);
+
+  const applied = tryAddConstraint(flange, concentricRec!.recommendations[0].candidate);
+  assert.equal(applied.check.allowed, true);
+  const afterApply = computeSmartRecommendations(applied.doc, ['C1', 'C2']);
+  assert.equal(
+    afterApply?.recommendations.some((r) => r.type === 'CONCENTRIC') ?? false,
+    false,
+    'Already-applied CONCENTRIC must be filtered out'
+  );
+
+  // 5. Fewer or more than 2 entities -> returns null
+  assert.equal(computeSmartRecommendations(flange, ['C1']), null);
+  assert.equal(computeSmartRecommendations(flange, ['C1', 'C2', 'C3']), null);
+});
+
+import {
+  applyBooleanOperation,
+  computeBooleanLoops,
+  computeBooleanPreviewMetrics,
+  computeSignedArea,
+  detectClosedContours,
+} from './booleanOps';
+
+test('Boolean operations (UNION / INTERSECT / SUBTRACT) compute exact areas and clean closed LINE/ARC contours', () => {
+  // 1. Overlapping Rectangle [0,0]-[80,60] (area=4800) + Circle center (80,30) R=20 (area=400π, half inside rect = 200π)
+  const { doc: base } = addParametricRectangle(
+    createEmptyDocument('bool-rect-circle'),
+    0,
+    0,
+    80,
+    60
+  );
+  const cCenter = addPoint(base, 80, 30);
+  addCircle(base, cCenter, 20);
+
+  const contours = detectClosedContours(base);
+  assert.equal(contours.length, 2, 'Should detect rectangle loop and circle');
+  const rectContour = contours.find((c) => c.kind === 'LOOP')!;
+  const circleContour = contours.find((c) => c.kind === 'CIRCLE')!;
+  assert.ok(Math.abs(rectContour.area - 4800) < 0.1);
+  assert.ok(Math.abs(circleContour.area - Math.PI * 400) < 0.1);
+
+  const halfCircleArea = 0.5 * Math.PI * 400;
+
+  // UNION: rect + semicircle boss
+  const uRes = applyBooleanOperation(base, rectContour, circleContour, 'UNION');
+  assert.equal(uRes.ok, true, uRes.error);
+  assert.equal(uRes.resultLoops.length, 1);
+  const uArea = Math.abs(computeSignedArea(uRes.resultLoops[0]));
+  assert.ok(
+    Math.abs(uArea - (4800 + halfCircleArea)) < 0.2,
+    `Expected union area ~${(4800 + halfCircleArea).toFixed(2)}, got ${uArea.toFixed(2)}`
+  );
+  // Output document has native LINE + ARC entities and re-detects as 1 closed contour
+  assert.ok(uRes.doc);
+  const uTypes = Object.values(uRes.doc!.entities).map((e) => e.type);
+  assert.ok(uTypes.includes('LINE') && uTypes.includes('ARC'));
+  assert.equal(detectClosedContours(uRes.doc!).length, 1);
+
+  // SUBTRACT (Rect - Circle): rect with semicircular notch
+  const sRes = applyBooleanOperation(base, rectContour, circleContour, 'SUBTRACT');
+  assert.equal(sRes.ok, true, sRes.error);
+  assert.equal(sRes.resultLoops.length, 1);
+  const sArea = Math.abs(computeSignedArea(sRes.resultLoops[0]));
+  assert.ok(
+    Math.abs(sArea - (4800 - halfCircleArea)) < 0.2,
+    `Expected subtract area ~${(4800 - halfCircleArea).toFixed(2)}, got ${sArea.toFixed(2)}`
+  );
+
+  // INTERSECT (Rect ∩ Circle): exact half-circle
+  const iRes = applyBooleanOperation(base, rectContour, circleContour, 'INTERSECT');
+  assert.equal(iRes.ok, true, iRes.error);
+  assert.equal(iRes.resultLoops.length, 1);
+  const iArea = Math.abs(computeSignedArea(iRes.resultLoops[0]));
+  assert.ok(
+    Math.abs(iArea - halfCircleArea) < 0.2,
+    `Expected intersect area ~${halfCircleArea.toFixed(2)}, got ${iArea.toFixed(2)}`
+  );
+
+  // 2. Overlapping Circle + Circle: Area(A ∪ B) + Area(A ∩ B) == Area(A) + Area(B)
+  const ccDoc = createEmptyDocument('bool-circle-circle');
+  const pA = addPoint(ccDoc, 0, 0);
+  const pB = addPoint(ccDoc, 20, 0);
+  addCircle(ccDoc, pA, 20);
+  addCircle(ccDoc, pB, 20);
+  const ccContours = detectClosedContours(ccDoc);
+  assert.equal(ccContours.length, 2);
+  const ccUnion = applyBooleanOperation(ccDoc, ccContours[0], ccContours[1], 'UNION');
+  const ccInter = applyBooleanOperation(ccDoc, ccContours[0], ccContours[1], 'INTERSECT');
+  const ccSub = applyBooleanOperation(ccDoc, ccContours[0], ccContours[1], 'SUBTRACT');
+  assert.equal(ccUnion.ok, true);
+  assert.equal(ccInter.ok, true);
+  assert.equal(ccSub.ok, true);
+  const aUnion = Math.abs(computeSignedArea(ccUnion.resultLoops[0]));
+  const aInter = Math.abs(computeSignedArea(ccInter.resultLoops[0]));
+  const aSub = Math.abs(computeSignedArea(ccSub.resultLoops[0]));
+  const singleCircle = Math.PI * 400;
+  assert.ok(Math.abs(aUnion + aInter - 2 * singleCircle) < 0.2);
+  assert.ok(Math.abs(aSub + aInter - singleCircle) < 0.2);
+
+  // 3. Chained Boolean: Take Union(Rect, Circle) and subtract a second circle on the left edge (0,30) R=15
+  const chainedDoc = uRes.doc!;
+  const leftC = addPoint(chainedDoc, 0, 30);
+  addCircle(chainedDoc, leftC, 15);
+  const chainedContours = detectClosedContours(chainedDoc);
+  assert.equal(chainedContours.length, 2, 'Chained boolean loop + new circle should both be detected');
+  const mainLoop = chainedContours.find((c) => c.kind === 'LOOP')!;
+  const notchCircle = chainedContours.find((c) => c.kind === 'CIRCLE')!;
+  const chainedSub = applyBooleanOperation(chainedDoc, mainLoop, notchCircle, 'SUBTRACT');
+  assert.equal(chainedSub.ok, true, chainedSub.error);
+  const expectedChainedArea = 4800 + halfCircleArea - 0.5 * Math.PI * 225;
+  const actualChainedArea = Math.abs(computeSignedArea(chainedSub.resultLoops[0]));
+  assert.ok(
+    Math.abs(actualChainedArea - expectedChainedArea) < 0.3,
+    `Expected chained area ~${expectedChainedArea.toFixed(2)}, got ${actualChainedArea.toFixed(2)}`
+  );
+
+  // 4. Disjoint circles -> clean error rejection
+  const disDoc = createEmptyDocument('bool-disjoint');
+  addCircle(disDoc, addPoint(disDoc, 0, 0), 10);
+  addCircle(disDoc, addPoint(disDoc, 100, 0), 10);
+  const disContours = detectClosedContours(disDoc);
+  const disRes = applyBooleanOperation(disDoc, disContours[0], disContours[1], 'UNION');
+  assert.equal(disRes.ok, false);
+  assert.ok(disRes.error && disRes.error.includes('不相交'));
+});
+
+test('Boolean interactive live preview metrics compute exact bounding box, segment counts, and net area (with holes)', () => {
+  // 1. Rect [0,0]-[80,60] + Circle (80,30) R=20 -> Union bounds should span [0,0] to [100,60]
+  const { doc } = addParametricRectangle(createEmptyDocument('preview-metrics-rect'), 0, 0, 80, 60);
+  addCircle(doc, addPoint(doc, 80, 30), 20);
+  const contours = detectClosedContours(doc);
+  const rect = contours.find((c) => c.kind === 'LOOP')!;
+  const circle = contours.find((c) => c.kind === 'CIRCLE')!;
+
+  const unionPreview = computeBooleanLoops(rect, circle, 'UNION');
+  assert.equal(unionPreview.ok, true);
+  const unionMetrics = computeBooleanPreviewMetrics(unionPreview.loops);
+  assert.equal(unionMetrics.loopCount, 1);
+  assert.ok(unionMetrics.segmentCount >= 5);
+  assert.ok(Math.abs(unionMetrics.bounds.minX - 0) < 0.05);
+  assert.ok(Math.abs(unionMetrics.bounds.maxX - 100) < 0.05);
+  assert.ok(Math.abs(unionMetrics.bounds.minY - 0) < 0.05);
+  assert.ok(Math.abs(unionMetrics.bounds.maxY - 60) < 0.05);
+  assert.ok(Math.abs(unionMetrics.width - 100) < 0.05);
+  assert.ok(Math.abs(unionMetrics.height - 60) < 0.05);
+  assert.ok(Math.abs(unionMetrics.netArea - (4800 + 200 * Math.PI)) < 0.25);
+
+  // 2. Concentric circles (outer R=30, inner R=10) SUBTRACT -> 2 loops (outer CCW + inner CW hole), netArea = π(900-100)
+  const ringDoc = createEmptyDocument('preview-metrics-ring');
+  const c1 = addPoint(ringDoc, 0, 0);
+  const c2 = addPoint(ringDoc, 0, 0);
+  addCircle(ringDoc, c1, 30);
+  addCircle(ringDoc, c2, 10);
+  const ringContours = detectClosedContours(ringDoc).sort((a, b) => b.area - a.area);
+  assert.equal(ringContours.length, 2);
+  const ringSub = computeBooleanLoops(ringContours[0], ringContours[1], 'SUBTRACT');
+  assert.equal(ringSub.ok, true);
+  const ringMetrics = computeBooleanPreviewMetrics(ringSub.loops);
+  assert.equal(ringMetrics.loopCount, 2);
+  assert.ok(Math.abs(ringMetrics.width - 60) < 0.05);
+  assert.ok(Math.abs(ringMetrics.height - 60) < 0.05);
+  assert.ok(
+    Math.abs(ringMetrics.netArea - Math.PI * (900 - 100)) < 0.25,
+    `Expected ring net area ${(Math.PI * 800).toFixed(2)}, got ${ringMetrics.netArea.toFixed(2)}`
+  );
+});
+
+import { exportDocumentToSVG } from './svgExport';
+
+test('Layered SVG vector export outputs standard SVG with distinct geometry, dimension, and constraint marker layers', () => {
+  // 1. Parametric bracket (lines + circles + 12 dimensions + 7 geometric constraints)
+  const bracket = buildParametricBracket();
+  const solved = solveDocument(bracket);
+  const res = exportDocumentToSVG(bracket, solved);
+
+  assert.ok(res.svg.startsWith('<?xml version="1.0" encoding="UTF-8"?>'));
+  assert.ok(res.svg.includes('xmlns="http://www.w3.org/2000/svg"'));
+  assert.ok(res.svg.includes('xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"'));
+  assert.ok(res.widthPx >= 520 && res.heightPx >= 380);
+
+  // Verify explicit semantic SVG layers exist in clear order
+  const bgIdx = res.svg.indexOf('id="layer-background"');
+  const geoIdx = res.svg.indexOf('id="layer-geometry"');
+  const vtxIdx = res.svg.indexOf('id="layer-vertices"');
+  const dimIdx = res.svg.indexOf('id="layer-dimensions"');
+  const conIdx = res.svg.indexOf('id="layer-constraints"');
+  const titleIdx = res.svg.indexOf('id="layer-titleblock"');
+  assert.ok(bgIdx > 0 && geoIdx > bgIdx && vtxIdx > geoIdx && dimIdx > vtxIdx && conIdx > dimIdx && titleIdx > conIdx);
+
+  // Verify Inkscape/Illustrator layer metadata + actual entities/dimensions/constraints
+  assert.ok(res.svg.includes('inkscape:groupmode="layer" inkscape:label="几何轮廓"'));
+  assert.ok(res.svg.includes('inkscape:groupmode="layer" inkscape:label="几何尺寸标注"'));
+  assert.ok(res.svg.includes('inkscape:groupmode="layer" inkscape:label="几何约束标记"'));
+  assert.ok(res.svg.includes('id="entity-L1"'));
+  assert.ok(res.svg.includes('id="entity-C1"'));
+  assert.ok(res.svg.includes('data-value="120.0"'));
+  assert.ok(res.svg.includes('data-value="Ø24.0"'));
+  assert.ok(res.svg.includes('data-constraint-type="HORIZONTAL"'));
+  assert.ok(res.svg.includes('data-constraint-type="VERTICAL"'));
+  assert.ok(res.svg.includes('data-constraint-type="FIXED"'));
+
+  const dimLayer = res.layers.find((l) => l.id === 'layer-dimensions');
+  const conLayer = res.layers.find((l) => l.id === 'layer-constraints');
+  assert.ok(dimLayer && dimLayer.count >= 10);
+  assert.ok(conLayer && conLayer.count >= 7);
+
+  // 2. Filleted rectangle exports ARC <path> with SVG A command, RADIUS dimension, and TANGENT constraint markers
+  const { doc: rectDoc, entityIds } = addParametricRectangle(
+    createEmptyDocument('支架 <A&B>'),
+    0,
+    0,
+    100,
+    60
+  );
+  const filletRes = applyFillet(rectDoc, entityIds[0], entityIds[1], 12);
+  assert.equal(filletRes.ok, true);
+  const filletSolved = solveDocument(filletRes.doc);
+  const filletSvg = exportDocumentToSVG(filletRes.doc, filletSolved);
+
+  assert.ok(filletSvg.svg.includes('支架 &lt;A&amp;B&gt;'), 'Must XML-escape document title');
+  assert.ok(filletSvg.svg.includes('data-entity-type="ARC"'), 'Should export fillet ARC entity');
+  assert.ok(/d="M [-\d.]+ [-\d.]+ A [-\d.]+ [-\d.]+ 0 [01] [01]/.test(filletSvg.svg), 'Should emit valid SVG elliptical arc path');
+  assert.ok(filletSvg.svg.includes('data-value="R12.0"'), 'Should export fillet radius dimension');
+  assert.ok(filletSvg.svg.includes('data-constraint-type="TANGENT"'), 'Should export tangent constraint markers');
+
+  // 3. Layer visibility options cleanly omit disabled layers
+  const minimal = exportDocumentToSVG(bracket, solved, {
+    includeGrid: false,
+    includeDimensions: false,
+    includeConstraints: false,
+    includeTitleBlock: false,
+  });
+  assert.equal(minimal.svg.includes('id="layer-dimensions"'), false);
+  assert.equal(minimal.svg.includes('id="layer-constraints"'), false);
+  assert.equal(minimal.svg.includes('id="layer-titleblock"'), false);
+  assert.ok(minimal.svg.includes('id="layer-geometry"'));
+});
+
+import {
+  buildProjectFilename,
+  deleteSketchFromLibrary,
+  loadSketchLibrary,
+  parseProjectFile,
+  renameSketchInLibrary,
+  saveSketchAsCopyInLibrary,
+  saveSketchToLibrary,
+  serializeProjectFile,
+  SKETCH_LIBRARY_STORAGE_KEY,
+} from './storage';
+
+function createMemoryStorage(): StorageLike {
+  const map = new Map<string, string>();
+  return {
+    getItem: (k) => map.get(k) ?? null,
+    setItem: (k, v) => {
+      map.set(k, v);
+    },
+    removeItem: (k) => {
+      map.delete(k);
+    },
+  };
+}
+
+test('Multi-sketch local library supports save, update-in-place, save-as copy, rename, delete, and ignores corrupted entries', () => {
+  const mem = createMemoryStorage();
+  const sketchA = addParametricRectangle(createEmptyDocument('底座草图'), 0, 0, 100, 60).doc;
+  const sketchB = buildParametricBracket();
+
+  // 1. Save two separate sketches cleanly without overwriting each other
+  const resA = saveSketchToLibrary(sketchA, { storage: mem, now: 1000 });
+  assert.equal(resA.ok, true);
+  assert.equal(resA.library.length, 1);
+  assert.equal(resA.record.name, '底座草图');
+  assert.equal(resA.record.entityCount, 4);
+
+  const resB = saveSketchToLibrary(sketchB, { storage: mem, now: 2000 });
+  assert.equal(resB.ok, true);
+  assert.equal(resB.library.length, 2);
+  // Sorted newest first
+  assert.equal(resB.library[0].id, resB.record.id);
+
+  // 2. Update sketchA in place preserves id & createdAt while bumping updatedAt
+  const updatedA = addParametricRectangle(resA.record.doc, 120, 0, 160, 40).doc;
+  const resA2 = saveSketchToLibrary(updatedA, {
+    sketchId: resA.record.id,
+    storage: mem,
+    now: 3000,
+  });
+  assert.equal(resA2.record.id, resA.record.id);
+  assert.equal(resA2.record.createdAt, 1000);
+  assert.equal(resA2.record.updatedAt, 3000);
+  assert.equal(resA2.record.entityCount, 8);
+  assert.equal(resA2.library.length, 2);
+  assert.equal(resA2.library[0].id, resA.record.id);
+
+  // 3. Save As creates a brand-new record with distinct id
+  const copyRes = saveSketchAsCopyInLibrary(resA2.record.doc, '底座草图 v2', mem, 4000);
+  assert.equal(copyRes.ok, true);
+  assert.notEqual(copyRes.record.id, resA.record.id);
+  assert.equal(copyRes.record.name, '底座草图 v2');
+  assert.equal(copyRes.library.length, 3);
+
+  // 4. Rename updates both record.name and record.doc.name
+  const renameRes = renameSketchInLibrary(resB.record.id, '定位支架终版', mem, 5000);
+  assert.equal(renameRes.ok, true);
+  assert.equal(renameRes.record?.name, '定位支架终版');
+  assert.equal(renameRes.record?.doc.name, '定位支架终版');
+
+  // 5. Delete removes only the target record
+  const delRes = deleteSketchFromLibrary(copyRes.record.id, mem);
+  assert.equal(delRes.ok, true);
+  assert.equal(delRes.library.length, 2);
+  assert.equal(loadSketchLibrary(mem).length, 2);
+
+  // 6. Corrupted entries in library JSON are safely skipped while valid sketches survive
+  const raw = JSON.parse(mem.getItem(SKETCH_LIBRARY_STORAGE_KEY)!);
+  raw.sketches.push({ id: 'broken', name: 'bad', doc: { broken: true } });
+  mem.setItem(SKETCH_LIBRARY_STORAGE_KEY, JSON.stringify(raw));
+  const recovered = loadSketchLibrary(mem);
+  assert.equal(recovered.length, 2);
+});
+
+test('Lossless .ecut.json project file round-trips all geometry and parametric constraints via importDrawingFile', () => {
+  const bracket = buildParametricBracket();
+  const filename = buildProjectFilename(bracket.name);
+  assert.ok(filename.endsWith('.ecut.json'));
+  assert.equal(buildProjectFilename('demo.ecut.json'), 'demo.ecut.json');
+
+  const serialized = serializeProjectFile(bracket, '2026-11-27T01:40:00.000Z');
+  const parsed = parseProjectFile(serialized);
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.equal(parsed.isEcutProject, true);
+    assert.equal(parsed.doc.name, bracket.name);
+    assert.equal(Object.keys(parsed.doc.points).length, Object.keys(bracket.points).length);
+    assert.equal(Object.keys(parsed.doc.entities).length, Object.keys(bracket.entities).length);
+    assert.equal(
+      Object.keys(parsed.doc.constraints).length,
+      Object.keys(bracket.constraints).length
+    );
+    // Solver confirms restored model remains fully constrained (DOF = 0)
+    assert.equal(solveDocument(parsed.doc).dof, 0);
+  }
+
+  // Round-trip through unified importDrawingFile dispatcher
+  const imported = importDrawingFile(filename, serialized);
+  assert.equal(imported.ok, true);
+  assert.ok(imported.doc);
+  assert.equal(Object.keys(imported.doc!.constraints).length, Object.keys(bracket.constraints).length);
+  assert.ok(imported.message.includes('无损恢复'));
+
+  // Rejects invalid / non-CAD JSON cleanly
+  const bad = importDrawingFile('broken.ecut.json', '{"hello":"world"}');
+  assert.equal(bad.ok, false);
+});
+
+
+

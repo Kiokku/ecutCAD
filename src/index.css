@@ -1,0 +1,114 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    overflow: hidden;
+    font-family: var(--font-sans);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom thin technical scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+/* eCutCAD calligraphic engineering logo trajectory gleam animation */
+@keyframes ecut-trace-gleam {
+  0% {
+    stroke-dashoffset: 24;
+    opacity: 0;
+  }
+  12% {
+    opacity: 0.95;
+  }
+  78% {
+    opacity: 0.9;
+  }
+  100% {
+    stroke-dashoffset: -112;
+    opacity: 0;
+  }
+}
+
+@keyframes ecut-trace-core {
+  0% {
+    stroke-dashoffset: 16;
+    opacity: 0;
+  }
+  15% {
+    opacity: 1;
+  }
+  80% {
+    opacity: 1;
+  }
+  100% {
+    stroke-dashoffset: -116;
+    opacity: 0;
+  }
+}
+
+@keyframes ecut-node-flash {
+  0%,
+  100% {
+    opacity: 0;
+    transform: scale(0.75);
+  }
+  40% {
+    opacity: 1;
+    transform: scale(1.4);
+  }
+}
+
+.ecut-gleam-halo {
+  stroke-dasharray: 22 130;
+  stroke-dashoffset: 24;
+  opacity: 0;
+  animation: ecut-trace-gleam 0.72s cubic-bezier(0.32, 0.08, 0.24, 1) both;
+}
+
+.ecut-gleam-core {
+  stroke-dasharray: 8 130;
+  stroke-dashoffset: 16;
+  opacity: 0;
+  animation: ecut-trace-core 0.72s cubic-bezier(0.32, 0.08, 0.24, 1) both;
+}
+
+.ecut-datum-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: ecut-node-flash 0.55s ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ecut-gleam-halo,
+  .ecut-gleam-core,
+  .ecut-datum-pulse {
+    animation: none !important;
+    opacity: 0 !important;
+  }
+}
+
