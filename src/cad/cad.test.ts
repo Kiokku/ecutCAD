@@ -219,7 +219,7 @@ test('Tool and geometric constraint shortcuts are 100% disjoint with zero duplic
     .filter((k): k is string => Boolean(k))
     .map((k) => k.toUpperCase());
 
-  assert.equal(toolKeys.length, 10, 'Expected 10 left-rail tool shortcuts');
+  assert.equal(toolKeys.length, 11, 'Expected 11 left-rail tool shortcuts');
   assert.equal(constraintKeys.length, 10, 'Expected 10 top-ribbon geometric constraint shortcuts');
   assert.equal(new Set(toolKeys).size, toolKeys.length, 'Tool shortcuts must have zero duplicates');
   assert.equal(
@@ -500,6 +500,10 @@ test('Left-rail tool shortcuts (S/M/L/R/C/A/K/F/B/D) switch tools deterministica
   assert.deepEqual(resolveKeyboardShortcut('a', doc, [l1.id], [], 'PAN'), {
     kind: 'TOOL',
     tool: 'ARC',
+  });
+  assert.deepEqual(resolveKeyboardShortcut('q', doc, [l1.id], [], 'SELECT'), {
+    kind: 'TOOL',
+    tool: 'ROTATE',
   });
   assert.deepEqual(resolveKeyboardShortcut('k', doc, [l1.id], [], 'LINE'), {
     kind: 'TOOL',
@@ -1304,6 +1308,97 @@ test('Over-constraint interception blocks HORIZONTAL+VERTICAL on a single line, 
     'Smart recommendations must not suggest VERTICAL on a HORIZONTAL line'
   );
 });
+
+import { computeDefaultRotatePivot, rotateSketchEntities } from './operations';
+
+test('Rotate tool rigidly rotates the fully-constrained L-bracket around its fixed datum and preserves parametric integrity', () => {
+  const bracket = buildParametricBracket();
+  assert.equal(solveDocument(bracket).dof, 0);
+
+  // 1. Default pivot auto-targets the FIXED datum P1 (-60, -40)
+  const pivot = computeDefaultRotatePivot(bracket, Object.keys(bracket.entities));
+  assert.equal(pivot.pointId, 'P1');
+  assert.ok(Math.abs(pivot.x - -60) < 1e-4 && Math.abs(pivot.y - -40) < 1e-4);
+
+  // 2. Arbitrary angle (+30° CCW around P1):
+  //    - P1 remains pinned at (-60, -40)
+  //    - P2 rotates from (60, -40) to (-60 + 120*cos30°, -40 + 120*sin30°)
+  //    - All 6 absolute H/V constraints auto-convert to 5 relative PARALLEL/PERPENDICULAR constraints
+  //    - Solver converges cleanly with DOF = 1 (exact rigid rotation DOF around P1)
+  const rot30 = rotateSketchEntities(bracket, { pivot, angleDeg: 30 });
+  assert.equal(rot30.ok, true, rot30.error);
+  assert.equal(rot30.rotatedEntityCount, 9);
+  assert.equal(rot30.hvConvertedFrom, 6);
+  assert.equal(rot30.relativeAddedCount, 5);
+  assert.equal(rot30.hvSwappedCount, 0);
+
+  const solved30 = solveDocument(rot30.doc);
+  assert.equal(solved30.converged, true);
+  assert.ok(solved30.maxResidual < 1e-4, `Expected residual < 1e-4, got ${solved30.maxResidual}`);
+  assert.equal(solved30.dof, 1, 'After converting 6 H/V -> 5 relative constraints, bracket should have 1 rotational DOF');
+
+  // Verify exact rigid coordinates of P1 (pinned) and P2 (bottom-right corner)
+  assert.ok(Math.hypot(rot30.doc.points['P1'].x - -60, rot30.doc.points['P1'].y - -40) < 1e-4);
+  const expectedP2X = -60 + 120 * Math.cos((30 * Math.PI) / 180);
+  const expectedP2Y = -40 + 120 * Math.sin((30 * Math.PI) / 180);
+  assert.ok(
+    Math.hypot(rot30.doc.points['P2'].x - expectedP2X, rot30.doc.points['P2'].y - expectedP2Y) < 1e-3,
+    `Expected P2=(${expectedP2X.toFixed(2)}, ${expectedP2Y.toFixed(2)}), got (${rot30.doc.points['P2'].x.toFixed(2)}, ${rot30.doc.points['P2'].y.toFixed(2)})`
+  );
+  // Bottom edge length remains exactly 120mm
+  const lenBottom = Math.hypot(
+    rot30.doc.points['P2'].x - rot30.doc.points['P1'].x,
+    rot30.doc.points['P2'].y - rot30.doc.points['P1'].y
+  );
+  assert.ok(Math.abs(lenBottom - 120) < 1e-3);
+
+  // Rotating a second time (+15° more -> 45° total) preserves all 5 relative constraints with zero loss
+  const rot45 = rotateSketchEntities(rot30.doc, { pivot, angleDeg: 15 });
+  assert.equal(rot45.ok, true);
+  assert.equal(rot45.hvConvertedFrom, 0);
+  assert.equal(solveDocument(rot45.doc).dof, 1);
+  const expectedP2X45 = -60 + 120 * Math.cos((45 * Math.PI) / 180);
+  const expectedP2Y45 = -40 + 120 * Math.sin((45 * Math.PI) / 180);
+  assert.ok(
+    Math.hypot(rot45.doc.points['P2'].x - expectedP2X45, rot45.doc.points['P2'].y - expectedP2Y45) < 1e-3
+  );
+
+  // 3. Orthogonal rotation (+90°): H <-> V swap cleanly, preserving DOF = 0 (fully constrained!)
+  const rot90 = rotateSketchEntities(bracket, { pivot, angleDeg: 90 });
+  assert.equal(rot90.ok, true);
+  assert.equal(rot90.hvSwappedCount, 6);
+  assert.equal(rot90.hvConvertedFrom, 0);
+  const solved90 = solveDocument(rot90.doc);
+  assert.equal(solved90.dof, 0, '+90° rotation must keep bracket fully constrained (DOF = 0)');
+  assert.ok(Math.hypot(rot90.doc.points['P2'].x - -60, rot90.doc.points['P2'].y - 80) < 1e-3);
+
+  // 4. 180° rotation: H/V stay intact, DOF = 0
+  const rot180 = rotateSketchEntities(bracket, { pivot, angleDeg: 180 });
+  assert.equal(rot180.ok, true);
+  assert.equal(rot180.hvSwappedCount, 0);
+  assert.equal(rot180.hvConvertedFrom, 0);
+  assert.equal(solveDocument(rot180.doc).dof, 0);
+  assert.ok(Math.hypot(rot180.doc.points['P2'].x - -180, rot180.doc.points['P2'].y - -40) < 1e-3);
+
+  // 5. Partial selection: rotating only 1 selected line leaves other entities untouched
+  const freeDoc = createEmptyDocument('partial-rotate');
+  const a1 = addPoint(freeDoc, 0, 0);
+  const a2 = addPoint(freeDoc, 50, 0);
+  const b1 = addPoint(freeDoc, 0, 100);
+  const b2 = addPoint(freeDoc, 50, 100);
+  const la = addLine(freeDoc, a1, a2);
+  addLine(freeDoc, b1, b2);
+  const partRes = rotateSketchEntities(freeDoc, {
+    entityIds: [la.id],
+    pivot: { x: 0, y: 0 },
+    angleDeg: 90,
+  });
+  assert.equal(partRes.ok, true);
+  assert.equal(partRes.rotatedEntityCount, 1);
+  assert.ok(Math.hypot(partRes.doc.points[a2].x - 0, partRes.doc.points[a2].y - 50) < 1e-5);
+  assert.ok(Math.hypot(partRes.doc.points[b2].x - 50, partRes.doc.points[b2].y - 100) < 1e-5);
+});
+
 
 
 

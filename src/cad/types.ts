@@ -156,6 +156,7 @@ export type ToolMode =
   | 'RECTANGLE'
   | 'CIRCLE'
   | 'ARC'
+  | 'ROTATE'
   | 'CHAMFER'
   | 'FILLET'
   | 'BOOLEAN'

@@ -32,6 +32,7 @@ import {
   addParametricRectangle,
   applyChamfer,
   applyFillet,
+  rotateSketchEntities,
   tryAddConstraint,
 } from './cad/operations';
 import { resolveKeyboardShortcut } from './cad/shortcuts';
@@ -1023,6 +1024,55 @@ export default function App() {
     [commitDoc, doc]
   );
 
+  const handleRotateEntities = useCallback(
+    (opts: { entityIds: EntityId[]; pivot: Vec2; angleDeg: number; pivotLabel?: string }) => {
+      const res = rotateSketchEntities(doc, {
+        entityIds: opts.entityIds,
+        pivot: opts.pivot,
+        angleDeg: opts.angleDeg,
+      });
+      if (!res.ok) {
+        setBanner({
+          kind: 'conflict',
+          title: '旋转未执行',
+          detail: res.error ?? '无法旋转所选图元。',
+        });
+        return;
+      }
+      if (res.rotatedPointCount === 0) {
+        setBanner({
+          kind: 'info',
+          title: '旋转角度为 0°',
+          detail: '图元位置未发生变化。',
+        });
+        return;
+      }
+      commitDoc(res.doc);
+      const sign = opts.angleDeg > 0 ? '+' : '';
+      const angleStr = `${sign}${Number(opts.angleDeg.toFixed(1))}°`;
+      const pivotDesc = opts.pivotLabel
+        ? `${opts.pivotLabel} (${opts.pivot.x.toFixed(1)}, ${opts.pivot.y.toFixed(1)})`
+        : `(${opts.pivot.x.toFixed(1)}, ${opts.pivot.y.toFixed(1)})`;
+
+      let constraintNote = '所有几何尺寸与相对约束均已保持。';
+      if (res.hvSwappedCount > 0) {
+        constraintNote = `已自动将 ${res.hvSwappedCount} 项水平/竖直约束互换，继续保持完全约束。`;
+      } else if (res.hvConvertedFrom > 0) {
+        constraintNote =
+          res.relativeAddedCount > 0
+            ? `已自动将 ${res.hvConvertedFrom} 项绝对水平/竖直约束转为 ${res.relativeAddedCount} 项相对平行/垂直约束，零件刚性形状保持不变。`
+            : `已释放 ${res.hvConvertedFrom} 项绝对水平/竖直约束以允许任意角度旋转。`;
+      }
+
+      setBanner({
+        kind: 'success',
+        title: `已绕 ${pivotDesc} 旋转 ${angleStr}（共 ${res.rotatedEntityCount} 个图元）`,
+        detail: `${constraintNote} 按 Ctrl+Z 可撤销。`,
+      });
+    },
+    [commitDoc, doc]
+  );
+
   return (
     <div className="h-screen w-screen flex flex-col bg-slate-50 text-slate-900 overflow-hidden">
       <TopBar
@@ -1150,6 +1200,7 @@ export default function App() {
             booleanLivePreview={booleanLivePreview}
             onToggleBooleanLivePreview={() => setBooleanLivePreview((v) => !v)}
             onApplyBoolean={handleApplyBoolean}
+            onRotateEntities={handleRotateEntities}
             onExitToSelect={() => handleSelectTool('SELECT')}
           />
         </div>

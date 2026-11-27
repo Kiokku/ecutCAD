@@ -14,6 +14,7 @@ import {
   Combine,
   ArrowLeftRight,
   RotateCcw,
+  RotateCw,
   Check,
 } from 'lucide-react';
 import {
@@ -39,6 +40,7 @@ import {
 import { computeConstraintMarkers, MarkerCategory } from '../cad/constraintMarkers';
 import { computeDocumentBounds } from '../cad/document';
 import { computeSegmentAngleGeometry, dist, dot, pointToSegmentDist, Vec2 } from '../cad/math';
+import { computeDefaultRotatePivot, RotatePivotInfo } from '../cad/operations';
 import { computeSmartRecommendations } from '../cad/smartRecommendations';
 import {
   ArcEntity,
@@ -122,6 +124,12 @@ interface CadCanvasProps {
   booleanLivePreview: boolean;
   onToggleBooleanLivePreview: () => void;
   onApplyBoolean: (contourA: ClosedContour, contourB: ClosedContour, op: BooleanOpType) => void;
+  onRotateEntities: (opts: {
+    entityIds: EntityId[];
+    pivot: Vec2;
+    angleDeg: number;
+    pivotLabel?: string;
+  }) => void;
   onExitToSelect?: () => void;
 }
 
@@ -193,6 +201,7 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
   booleanLivePreview,
   onToggleBooleanLivePreview,
   onApplyBoolean,
+  onRotateEntities,
   onExitToSelect,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -355,19 +364,67 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
   const dimHitBoxesRef = useRef<DimensionHitBox[]>([]);
   const constraintHitBoxesRef = useRef<ConstraintHitBox[]>([]);
 
+  // Rotate tool state (scope, smart pivot, angle input, interactive canvas drag)
+  const [rotateScope, setRotateScope] = useState<'ALL' | 'SELECTED'>('ALL');
+  const [manualRotatePivot, setManualRotatePivot] = useState<RotatePivotInfo | null>(null);
+  const [rotatePickingPivot, setRotatePickingPivot] = useState(false);
+  const [rotateAngleInput, setRotateAngleInput] = useState('30');
+  const [rotatePreviewVisible, setRotatePreviewVisible] = useState(true);
+  const [rotateHoveredPresetDeg, setRotateHoveredPresetDeg] = useState<number | null>(null);
+  const [rotateDrag, setRotateDrag] = useState<{
+    startAngleRad: number;
+    currentAngleDeg: number;
+    startWorld: Vec2;
+    radiusPx: number;
+  } | null>(null);
+
+  const effectiveRotateEntityIds = useMemo(() => {
+    if (rotateScope === 'SELECTED' && selectedEntities.length > 0) {
+      return selectedEntities.filter((id) => Boolean(doc.entities[id]));
+    }
+    return Object.keys(doc.entities);
+  }, [doc.entities, rotateScope, selectedEntities]);
+
+  const activeRotatePivot = useMemo<RotatePivotInfo>(() => {
+    if (manualRotatePivot) {
+      if (manualRotatePivot.pointId && doc.points[manualRotatePivot.pointId]) {
+        const pt = doc.points[manualRotatePivot.pointId];
+        return { ...manualRotatePivot, x: pt.x, y: pt.y };
+      }
+      return manualRotatePivot;
+    }
+    return computeDefaultRotatePivot(doc, effectiveRotateEntityIds, selectedPoints);
+  }, [doc, effectiveRotateEntityIds, manualRotatePivot, selectedPoints]);
+
+  useEffect(() => {
+    setManualRotatePivot(null);
+  }, [doc.id]);
+
   // Reset in-progress draft when tool changes
   useEffect(() => {
     setLineStart(null);
     setRectStart(null);
     setCircleCenter(null);
     setArcDraft(null);
+    setRotateDrag(null);
+    setRotatePickingPivot(false);
+    setRotateHoveredPresetDeg(null);
+    if (tool === 'ROTATE') {
+      setRotateScope(selectedEntities.length > 0 ? 'SELECTED' : 'ALL');
+      setRotatePreviewVisible(true);
+    } else {
+      setManualRotatePivot(null);
+    }
   }, [tool]);
 
   // Escape cancels active drawing chain first; if no draft is active, returns to SELECT tool
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (lineStart || rectStart || circleCenter || arcDraft || inlineDim) {
+        if (rotateDrag || rotatePickingPivot) {
+          setRotateDrag(null);
+          setRotatePickingPivot(false);
+        } else if (lineStart || rectStart || circleCenter || arcDraft || inlineDim) {
           setLineStart(null);
           setRectStart(null);
           setCircleCenter(null);
@@ -380,7 +437,7 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [arcDraft, circleCenter, inlineDim, lineStart, onExitToSelect, rectStart, tool]);
+  }, [arcDraft, circleCenter, inlineDim, lineStart, onExitToSelect, rectStart, rotateDrag, rotatePickingPivot, tool]);
 
   // Measure container via ResizeObserver
   useEffect(() => {
@@ -1892,8 +1949,198 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       ctx.restore();
     }
 
+    // Rotate tool overlay: pivot datum reticle, live rotated ghost entities & protractor arc
+    if (tool === 'ROTATE' && effectiveRotateEntityIds.length > 0) {
+      ctx.save();
+      const pivotW = { x: activeRotatePivot.x, y: activeRotatePivot.y };
+      const pivotS = worldToScreen(pivotW.x, pivotW.y);
+
+      const parsedInputDeg = parseFloat(rotateAngleInput);
+      const previewDeg = rotateDrag
+        ? rotateDrag.currentAngleDeg
+        : !rotatePickingPivot && rotateHoveredPresetDeg !== null
+          ? rotateHoveredPresetDeg
+          : !rotatePickingPivot && rotatePreviewVisible && Number.isFinite(parsedInputDeg)
+            ? parsedInputDeg
+            : 0;
+
+      if (Math.abs(previewDeg) > 0.05) {
+        const rad = (previewDeg * Math.PI) / 180;
+        const cosA = Math.cos(rad);
+        const sinA = Math.sin(rad);
+        const rotPt = (p: Vec2): Vec2 => {
+          const dx = p.x - pivotW.x;
+          const dy = p.y - pivotW.y;
+          return {
+            x: pivotW.x + dx * cosA - dy * sinA,
+            y: pivotW.y + dx * sinA + dy * cosA,
+          };
+        };
+
+        // 1. Draw rotated ghost preview of all target entities
+        const strokeGhost = (strokeStyle: string, lineWidth: number, dash: number[]) => {
+          ctx.strokeStyle = strokeStyle;
+          ctx.lineWidth = lineWidth;
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.setLineDash(dash);
+          for (const eid of effectiveRotateEntityIds) {
+            const ent = doc.entities[eid];
+            if (!ent) continue;
+            ctx.beginPath();
+            if (ent.type === 'LINE') {
+              const a = doc.points[ent.p1];
+              const b = doc.points[ent.p2];
+              if (!a || !b) continue;
+              const ra = worldToScreen(rotPt(a).x, rotPt(a).y);
+              const rb = worldToScreen(rotPt(b).x, rotPt(b).y);
+              ctx.moveTo(ra.x, ra.y);
+              ctx.lineTo(rb.x, rb.y);
+            } else if (ent.type === 'CIRCLE') {
+              const c = doc.points[ent.center];
+              if (!c) continue;
+              const rc = worldToScreen(rotPt(c).x, rotPt(c).y);
+              ctx.arc(rc.x, rc.y, ent.radius * camera.scale, 0, Math.PI * 2);
+            } else {
+              const c = doc.points[ent.center];
+              const p1 = doc.points[ent.p1];
+              const p2 = doc.points[ent.p2];
+              if (!c || !p1 || !p2) continue;
+              const rcW = rotPt(c);
+              const rp1W = rotPt(p1);
+              const rp2W = rotPt(p2);
+              const rc = worldToScreen(rcW.x, rcW.y);
+              const a1 = Math.atan2(-(rp1W.y - rcW.y), rp1W.x - rcW.x);
+              const a2 = Math.atan2(-(rp2W.y - rcW.y), rp2W.x - rcW.x);
+              ctx.arc(rc.x, rc.y, ent.radius * camera.scale, a1, a2, ent.ccw);
+            }
+            ctx.stroke();
+          }
+        };
+
+        strokeGhost('rgba(37, 99, 235, 0.16)', 6, []);
+        strokeGhost('rgba(37, 99, 235, 0.92)', 2.1, [7, 4]);
+        ctx.setLineDash([]);
+
+        // 2. Protractor sector, reference ray, swept ray & live degree readout
+        const startWorldAngle = rotateDrag ? rotateDrag.startAngleRad : 0;
+        const endWorldAngle = startWorldAngle + rad;
+        const arcR = rotateDrag
+          ? Math.min(Math.max(rotateDrag.radiusPx, 44), 140)
+          : 64;
+
+        // Canvas screen Y is inverted relative to world Y
+        const startScreenAngle = -startWorldAngle;
+        const endScreenAngle = -endWorldAngle;
+        const anticlockwise = previewDeg > 0;
+
+        // Filled angular wedge
+        ctx.beginPath();
+        ctx.moveTo(pivotS.x, pivotS.y);
+        ctx.arc(pivotS.x, pivotS.y, arcR, startScreenAngle, endScreenAngle, anticlockwise);
+        ctx.closePath();
+        ctx.fillStyle = 'rgba(37, 99, 235, 0.10)';
+        ctx.fill();
+
+        // Start & end guide rays
+        ctx.strokeStyle = 'rgba(100, 116, 139, 0.6)';
+        ctx.lineWidth = 1.25;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(pivotS.x, pivotS.y);
+        ctx.lineTo(
+          pivotS.x + Math.cos(startScreenAngle) * (arcR + 18),
+          pivotS.y + Math.sin(startScreenAngle) * (arcR + 18)
+        );
+        ctx.stroke();
+
+        ctx.strokeStyle = '#2563EB';
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.moveTo(pivotS.x, pivotS.y);
+        ctx.lineTo(
+          pivotS.x + Math.cos(endScreenAngle) * (arcR + 18),
+          pivotS.y + Math.sin(endScreenAngle) * (arcR + 18)
+        );
+        ctx.stroke();
+
+        // Protractor arc stroke
+        ctx.beginPath();
+        ctx.arc(pivotS.x, pivotS.y, arcR, startScreenAngle, endScreenAngle, anticlockwise);
+        ctx.strokeStyle = '#2563EB';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        // Angle readout pill
+        const midScreenAngle = -(startWorldAngle + rad / 2);
+        const lx = pivotS.x + Math.cos(midScreenAngle) * (arcR + 26);
+        const ly = pivotS.y + Math.sin(midScreenAngle) * (arcR + 26);
+        const sign = previewDeg > 0 ? '+' : '';
+        const degText = `${rotateDrag ? '拖拽 ' : '预览 '}${sign}${previewDeg.toFixed(1)}°`;
+        ctx.font = '600 11px "IBM Plex Mono", monospace';
+        const tw = ctx.measureText(degText).width + 14;
+        const th = 20;
+        const bx = Math.min(Math.max(lx - tw / 2, 10), size.width - tw - 10);
+        const by = Math.min(Math.max(ly - th / 2, 54), size.height - th - 58);
+
+        ctx.fillStyle = '#2563EB';
+        ctx.beginPath();
+        ctx.roundRect(bx, by, tw, th, 4);
+        ctx.fill();
+        ctx.fillStyle = '#FFFFFF';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(degText, bx + tw / 2, by + th / 2 + 0.5);
+      }
+
+      // 3. Pivot datum bullseye crosshair
+      ctx.strokeStyle = '#D97706';
+      ctx.fillStyle = '#FFFBEB';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(pivotS.x, pivotS.y, 11, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(pivotS.x - 16, pivotS.y);
+      ctx.lineTo(pivotS.x + 16, pivotS.y);
+      ctx.moveTo(pivotS.x, pivotS.y - 16);
+      ctx.lineTo(pivotS.x, pivotS.y + 16);
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+
+      ctx.fillStyle = '#D97706';
+      ctx.beginPath();
+      ctx.arc(pivotS.x, pivotS.y, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Compact pivot label pill
+      const pivotTag = `旋转中心 · ${activeRotatePivot.label}`;
+      ctx.font = '600 10.5px "IBM Plex Sans", system-ui, sans-serif';
+      const ptw = ctx.measureText(pivotTag).width + 12;
+      const pth = 18;
+      const pbx = Math.min(Math.max(pivotS.x + 14, 10), size.width - ptw - 10);
+      const pby = Math.min(Math.max(pivotS.y + 12, 54), size.height - pth - 58);
+      ctx.fillStyle = 'rgba(255, 251, 235, 0.96)';
+      ctx.strokeStyle = '#F59E0B';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(pbx, pby, ptw, pth, 4);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#B45309';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(pivotTag, pbx + 6, pby + pth / 2 + 0.5);
+
+      ctx.restore();
+    }
+
     ctx.restore();
   }, [
+    activeRotatePivot,
     activeSnap,
     arcDraft,
     booleanContourA,
@@ -1911,6 +2158,7 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
     diagnosticPointIds,
     doc,
     dofViewEnabled,
+    effectiveRotateEntityIds,
     filterState,
     hoveredBooleanContour,
     hoveredConstraintId,
@@ -1919,6 +2167,11 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
     hoveredSmartRecId,
     lineStart,
     rectStart,
+    rotateAngleInput,
+    rotateDrag,
+    rotateHoveredPresetDeg,
+    rotatePickingPivot,
+    rotatePreviewVisible,
     screenToWorld,
     selectedEntities,
     selectedPoints,
@@ -1958,6 +2211,8 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       setRectStart(null);
       setCircleCenter(null);
       setArcDraft(null);
+      setRotateDrag(null);
+      setRotatePickingPivot(false);
       return;
     }
 
@@ -2127,6 +2382,45 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       return;
     }
 
+    if (tool === 'ROTATE') {
+      if (rotatePickingPivot) {
+        const label = snapped.pointId
+          ? snapped.pointId
+          : snapped.kind === 'CENTER'
+            ? '圆心'
+            : snapped.kind === 'MIDPOINT'
+              ? '中点'
+              : '自定义点';
+        setManualRotatePivot({
+          x: snapped.x,
+          y: snapped.y,
+          pointId: snapped.pointId,
+          label,
+        });
+        setRotatePickingPivot(false);
+        return;
+      }
+
+      if (effectiveRotateEntityIds.length === 0) return;
+
+      const dx = rawW.x - activeRotatePivot.x;
+      const dy = rawW.y - activeRotatePivot.y;
+      const distPx = Math.hypot(dx, dy) * camera.scale;
+      if (distPx < 8) {
+        // Clicking directly on the pivot bullseye enters pivot picking mode
+        setRotatePickingPivot(true);
+        return;
+      }
+
+      setRotateDrag({
+        startAngleRad: Math.atan2(dy, dx),
+        currentAngleDeg: 0,
+        startWorld: rawW,
+        radiusPx: distPx,
+      });
+      return;
+    }
+
     if (tool === 'CHAMFER' || tool === 'FILLET') {
       const hit = hitTest(sx, sy);
       if (hit.entityId && doc.entities[hit.entityId]?.type === 'LINE') {
@@ -2219,6 +2513,43 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       return;
     }
 
+    if (rotateDrag) {
+      const dx = w.x - activeRotatePivot.x;
+      const dy = w.y - activeRotatePivot.y;
+      if (Math.hypot(dx, dy) > 1e-4) {
+        const curAngleRad = Math.atan2(dy, dx);
+        let deltaDeg = ((curAngleRad - rotateDrag.startAngleRad) * 180) / Math.PI;
+        while (deltaDeg > 180) deltaDeg -= 360;
+        while (deltaDeg <= -180) deltaDeg += 360;
+        if (e.shiftKey) {
+          deltaDeg = Math.round(deltaDeg / 15) * 15;
+        } else {
+          deltaDeg = Math.round(deltaDeg * 2) / 2;
+        }
+        setRotateDrag((prev) =>
+          prev
+            ? {
+                ...prev,
+                currentAngleDeg: deltaDeg,
+                radiusPx: Math.hypot(dx, dy) * camera.scale,
+              }
+            : null
+        );
+      }
+      return;
+    }
+
+    if (tool === 'ROTATE') {
+      setHoveredEntityId(null);
+      setHoveredPointId(null);
+      if (hoveredMarkerTip) {
+        setHoveredMarkerTip(null);
+        onHoverConstraint(null);
+      }
+      setActiveSnap(rotatePickingPivot ? computeSnap(w) : null);
+      return;
+    }
+
     if (tool === 'BOOLEAN') {
       const hit = hitTest(sx, sy);
       let hoverContour = hit.entityId ? findContourByEntity(closedContours, hit.entityId) : null;
@@ -2266,20 +2597,39 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       draggingRef.current = null;
       onDragPoints([], true);
     }
+    if (rotateDrag) {
+      const committedDeg = rotateDrag.currentAngleDeg;
+      setRotateDrag(null);
+      if (Math.abs(committedDeg) >= 0.5) {
+        setRotatePreviewVisible(false);
+        onRotateEntities({
+          entityIds: effectiveRotateEntityIds,
+          pivot: { x: activeRotatePivot.x, y: activeRotatePivot.y },
+          angleDeg: committedDeg,
+          pivotLabel: activeRotatePivot.label,
+        });
+      }
+    }
   };
 
   const cursorClass =
     tool === 'PAN'
       ? 'cursor-grab active:cursor-grabbing'
-      : tool === 'BOOLEAN'
-        ? hoveredBooleanContour
-          ? 'cursor-pointer'
-          : 'cursor-default'
-        : tool === 'SELECT'
-          ? hoveredEntityId || hoveredPointId || hoveredMarkerTip
+      : tool === 'ROTATE'
+        ? rotatePickingPivot
+          ? 'cursor-crosshair'
+          : rotateDrag
+            ? 'cursor-grabbing'
+            : 'cursor-grab'
+        : tool === 'BOOLEAN'
+          ? hoveredBooleanContour
             ? 'cursor-pointer'
             : 'cursor-default'
-          : 'cursor-crosshair';
+          : tool === 'SELECT'
+            ? hoveredEntityId || hoveredPointId || hoveredMarkerTip
+              ? 'cursor-pointer'
+              : 'cursor-default'
+            : 'cursor-crosshair';
 
   const dofCounts = Object.values(solveResult.entityDof).reduce(
     (acc, info) => {
@@ -2318,6 +2668,8 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
             : 'hover'
           : 'none'
       }
+      data-tool={tool}
+      data-rotate-pivot={`${activeRotatePivot.x.toFixed(1)},${activeRotatePivot.y.toFixed(1)}`}
       data-entity-count={Object.keys(doc.entities).length}
       data-constraint-count={Object.keys(doc.constraints).length}
     >
@@ -2764,6 +3116,177 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
               />
               {booleanLivePreview ? '实时预览：开' : '实时预览：关'}
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Floating Rotate Tool Control Bar (Active when tool === 'ROTATE') */}
+      {tool === 'ROTATE' && (
+        <div
+          role="toolbar"
+          aria-label="旋转图元工具栏"
+          data-testid="rotate-hud"
+          onMouseDown={(e) => e.stopPropagation()}
+          className="absolute bottom-12 left-1/2 -translate-x-1/2 z-25 w-max max-w-[calc(100%-32px)] bg-white/95 backdrop-blur-md border border-slate-200 shadow-lg rounded-lg px-3 py-2 flex flex-col gap-1.5"
+        >
+          <div className="flex items-center gap-2 flex-wrap">
+            <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-900 whitespace-nowrap">
+              <RotateCw className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+              <span>旋转</span>
+            </div>
+
+            {/* Scope switcher: All vs Selected */}
+            <div
+              className="inline-flex items-center bg-slate-100 p-0.5 rounded-md border border-slate-200/80"
+              role="radiogroup"
+              aria-label="选择旋转范围"
+            >
+              <button
+                type="button"
+                role="radio"
+                aria-checked={rotateScope === 'ALL' || selectedEntities.length === 0}
+                data-testid="rotate-scope-all"
+                onClick={() => setRotateScope('ALL')}
+                className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                  rotateScope === 'ALL' || selectedEntities.length === 0
+                    ? 'bg-blue-600 text-white shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                全部 ({Object.keys(doc.entities).length})
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={rotateScope === 'SELECTED' && selectedEntities.length > 0}
+                disabled={selectedEntities.length === 0}
+                data-testid="rotate-scope-selected"
+                onClick={() => setRotateScope('SELECTED')}
+                className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+                  selectedEntities.length === 0
+                    ? 'text-slate-400 cursor-not-allowed'
+                    : rotateScope === 'SELECTED'
+                      ? 'bg-blue-600 text-white shadow-2xs cursor-pointer'
+                      : 'text-slate-600 hover:text-slate-900 cursor-pointer'
+                }`}
+              >
+                已选 ({selectedEntities.length})
+              </button>
+            </div>
+
+            <div className="w-px h-4 bg-slate-200" />
+
+            {/* Pivot picker */}
+            <button
+              type="button"
+              data-testid="rotate-pick-pivot-btn"
+              onClick={() => setRotatePickingPivot((v) => !v)}
+              title="点击后在画布上选择新的旋转基准点（支持端点/圆心捕捉）"
+              className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border transition-colors cursor-pointer whitespace-nowrap ${
+                rotatePickingPivot
+                  ? 'bg-amber-50 border-amber-400 text-amber-800'
+                  : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <Crosshair className="w-3 h-3 text-amber-600 shrink-0" />
+              <span>{rotatePickingPivot ? '点击画布选中心...' : '重选中心'}</span>
+            </button>
+
+            <div className="w-px h-4 bg-slate-200" />
+
+            {/* Exact angle form */}
+            <form
+              className="inline-flex items-center gap-1"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const deg = parseFloat(rotateAngleInput);
+                if (!Number.isFinite(deg)) return;
+                setRotatePreviewVisible(false);
+                setRotateHoveredPresetDeg(null);
+                onRotateEntities({
+                  entityIds: effectiveRotateEntityIds,
+                  pivot: { x: activeRotatePivot.x, y: activeRotatePivot.y },
+                  angleDeg: deg,
+                  pivotLabel: activeRotatePivot.label,
+                });
+              }}
+            >
+              <label htmlFor="rotate-angle-input" className="text-[11px] text-slate-600 whitespace-nowrap">
+                角度
+              </label>
+              <input
+                id="rotate-angle-input"
+                data-testid="rotate-angle-input"
+                type="number"
+                step="5"
+                value={rotateAngleInput}
+                onFocus={() => setRotatePreviewVisible(true)}
+                onChange={(e) => {
+                  setRotateAngleInput(e.target.value);
+                  setRotatePreviewVisible(true);
+                }}
+                className="w-16 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-blue-600"
+              />
+              <span className="text-[11px] font-mono text-slate-500">°</span>
+              <button
+                type="submit"
+                data-testid="rotate-apply-btn"
+                onMouseEnter={() => setRotatePreviewVisible(true)}
+                disabled={effectiveRotateEntityIds.length === 0 || !Number.isFinite(parseFloat(rotateAngleInput))}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded transition-colors whitespace-nowrap ${
+                  effectiveRotateEntityIds.length > 0 && Number.isFinite(parseFloat(rotateAngleInput))
+                    ? 'bg-blue-600 hover:bg-blue-700 text-white cursor-pointer'
+                    : 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                }`}
+              >
+                <Check className="w-3.5 h-3.5" />
+                应用旋转
+              </button>
+            </form>
+
+            {/* Quick angle presets */}
+            <div className="inline-flex items-center gap-1">
+              {[-90, -45, 45, 90].map((presetDeg) => (
+                <button
+                  key={presetDeg}
+                  type="button"
+                  data-testid={`rotate-preset-${presetDeg}`}
+                  disabled={effectiveRotateEntityIds.length === 0}
+                  onMouseEnter={() => setRotateHoveredPresetDeg(presetDeg)}
+                  onMouseLeave={() => setRotateHoveredPresetDeg(null)}
+                  onClick={() => {
+                    setRotatePreviewVisible(false);
+                    setRotateHoveredPresetDeg(null);
+                    onRotateEntities({
+                      entityIds: effectiveRotateEntityIds,
+                      pivot: { x: activeRotatePivot.x, y: activeRotatePivot.y },
+                      angleDeg: presetDeg,
+                      pivotLabel: activeRotatePivot.label,
+                    });
+                  }}
+                  title={`绕当前中心立即旋转 ${presetDeg > 0 ? '+' : ''}${presetDeg}°`}
+                  className={`px-1.5 py-0.5 text-[11px] font-mono font-medium rounded border transition-colors whitespace-nowrap ${
+                    effectiveRotateEntityIds.length > 0
+                      ? 'bg-white border-slate-200 text-slate-700 hover:border-blue-400 hover:text-blue-700 hover:bg-blue-50/60 cursor-pointer'
+                      : 'bg-slate-50 border-slate-200 text-slate-300 cursor-not-allowed'
+                  }`}
+                >
+                  {presetDeg > 0 ? `+${presetDeg}°` : `${presetDeg}°`}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Pivot & gesture hint row */}
+          <div className="flex items-center justify-between gap-3 text-[11px] text-slate-600">
+            <span data-testid="rotate-pivot-status" className="font-mono text-amber-800 bg-amber-50 border border-amber-200/80 px-1.5 py-0.5 rounded whitespace-nowrap">
+              中心：{activeRotatePivot.label} ({activeRotatePivot.x.toFixed(1)}, {activeRotatePivot.y.toFixed(1)})
+            </span>
+            <span className="truncate text-slate-500">
+              {rotatePickingPivot
+                ? '请在画布上点击新的旋转中心（自动捕捉端点/圆心/中点），按 Esc 取消'
+                : '支持直接按住画布拖拽旋转（按住 Shift 吸附 15°），正值为逆时针'}
+            </span>
           </div>
         </div>
       )}

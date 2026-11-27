@@ -1,17 +1,18 @@
 /**
  * Unified Constraint Eligibility & Conflict-Free Keyboard Shortcut Resolver
  *
- * All 20 single-key shortcuts (10 left-rail drafting/modify tools + 10 top-ribbon
+ * All 21 single-key shortcuts (11 left-rail drafting/modify tools + 10 top-ribbon
  * geometric constraints) are strictly disjoint — zero key collisions between tools
  * and constraints, and zero duplicate keys within constraints.
  *
- * Left ToolRail (10 unique keys):
+ * Left ToolRail (11 unique keys):
  * - S: 选择 / 拖拽 (SELECT)
  * - M: 平移视图 (PAN / Move view)
  * - L: 直线 (LINE)
  * - R: 矩形 (RECTANGLE)
  * - C: 圆 (CIRCLE)
  * - A: 圆弧 (ARC)
+ * - Q: 旋转图元 (ROTATE)
  * - K: 倒角 (CHAMFER)
  * - F: 倒圆角 (FILLET)
  * - B: 布尔运算 (BOOLEAN)
@@ -39,6 +40,7 @@ export const TOOL_SHORTCUTS: Record<ToolMode, string> = {
   RECTANGLE: 'R',
   CIRCLE: 'C',
   ARC: 'A',
+  ROTATE: 'Q',
   CHAMFER: 'K',
   FILLET: 'F',
   BOOLEAN: 'B',

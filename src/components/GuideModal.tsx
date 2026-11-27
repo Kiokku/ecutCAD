@@ -13,6 +13,7 @@ const TOOL_SHORTCUT_LIST = [
   { key: TOOL_SHORTCUTS.RECTANGLE, name: '矩形', desc: '两点绘制带水平/竖直约束的矩形' },
   { key: TOOL_SHORTCUTS.CIRCLE, name: '圆', desc: '先定圆心、再定半径绘制圆' },
   { key: TOOL_SHORTCUTS.ARC, name: '圆弧', desc: '依次点击圆心、起点与终点' },
+  { key: TOOL_SHORTCUTS.ROTATE, name: '旋转图元', desc: '绕基准点拖拽或输入角度旋转整个零件或所选图元' },
   { key: TOOL_SHORTCUTS.CHAMFER, name: '倒角', desc: '依次点击两条相交直线生成斜倒角' },
   { key: TOOL_SHORTCUTS.FILLET, name: '倒圆角', desc: '依次点击两条相交直线生成相切圆弧' },
   { key: TOOL_SHORTCUTS.BOOLEAN, name: '布尔运算', desc: '选择两个封闭轮廓执行并集、交集或差集组合' },

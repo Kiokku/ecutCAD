@@ -103,6 +103,17 @@ export const ConstraintRibbon: React.FC<ConstraintRibbonProps> = ({
           </div>
         )}
 
+        {tool === 'ROTATE' && (
+          <div className="flex items-center gap-1.5 pr-2.5 mr-1.5 border-r border-slate-200">
+            <span className="text-xs font-semibold text-blue-700 whitespace-nowrap">
+              旋转模式
+            </span>
+            <span className="text-[11px] text-slate-500 whitespace-nowrap">
+              拖拽画布或底部输入角度
+            </span>
+          </div>
+        )}
+
         {/* Geometric constraints */}
         <span className="text-[11px] font-medium text-slate-400 mr-1 whitespace-nowrap">
           几何约束

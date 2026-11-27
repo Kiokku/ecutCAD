@@ -442,3 +442,345 @@ export function applyFillet(
 
   return { ok: true, doc: curDoc, newEntityId: filletArc.id };
 }
+
+export interface RotatePivotInfo {
+  x: number;
+  y: number;
+  pointId?: PointId;
+  label: string;
+}
+
+/**
+ * Determine a smart default pivot point for rotating the given entities:
+ * 1. Currently selected point (if exactly 1 point selected)
+ * 2. Fixed datum point (`FIXED` constraint or `pt.fixed`) in the sketch
+ * 3. Bounding-box center of the target entities
+ * 4. World origin (0, 0)
+ */
+export function computeDefaultRotatePivot(
+  doc: CadDocument,
+  targetEntityIds: EntityId[],
+  selectedPoints: PointId[] = []
+): RotatePivotInfo {
+  if (selectedPoints.length === 1) {
+    const pt = doc.points[selectedPoints[0]];
+    if (pt) {
+      return { x: pt.x, y: pt.y, pointId: pt.id, label: pt.id };
+    }
+  }
+
+  const targetIds =
+    targetEntityIds.length > 0
+      ? targetEntityIds.filter((id) => Boolean(doc.entities[id]))
+      : Object.keys(doc.entities);
+
+  const targetPointIds = new Set<PointId>();
+  for (const eid of targetIds) {
+    const e = doc.entities[eid];
+    if (!e) continue;
+    if (e.type === 'LINE') {
+      targetPointIds.add(e.p1);
+      targetPointIds.add(e.p2);
+    } else if (e.type === 'CIRCLE') {
+      targetPointIds.add(e.center);
+    } else {
+      targetPointIds.add(e.center);
+      targetPointIds.add(e.p1);
+      targetPointIds.add(e.p2);
+    }
+  }
+
+  // Prefer a FIXED datum point attached to the target entities
+  for (const c of Object.values(doc.constraints)) {
+    if (c.type === 'FIXED' && c.points && c.points.length > 0) {
+      const pid = c.points[0];
+      if ((targetPointIds.size === 0 || targetPointIds.has(pid)) && doc.points[pid]) {
+        const pt = doc.points[pid];
+        return { x: pt.x, y: pt.y, pointId: pt.id, label: `${pt.id} 固定点` };
+      }
+    }
+  }
+  for (const pid of targetPointIds) {
+    const pt = doc.points[pid];
+    if (pt?.fixed) {
+      return { x: pt.x, y: pt.y, pointId: pt.id, label: `${pt.id} 固定点` };
+    }
+  }
+
+  // Fallback to bounding-box center of target entities
+  if (targetIds.length > 0) {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const eid of targetIds) {
+      const e = doc.entities[eid];
+      if (!e) continue;
+      if (e.type === 'LINE') {
+        const a = doc.points[e.p1];
+        const b = doc.points[e.p2];
+        if (a) {
+          minX = Math.min(minX, a.x);
+          maxX = Math.max(maxX, a.x);
+          minY = Math.min(minY, a.y);
+          maxY = Math.max(maxY, a.y);
+        }
+        if (b) {
+          minX = Math.min(minX, b.x);
+          maxX = Math.max(maxX, b.x);
+          minY = Math.min(minY, b.y);
+          maxY = Math.max(maxY, b.y);
+        }
+      } else {
+        const c = doc.points[e.center];
+        if (c) {
+          minX = Math.min(minX, c.x - e.radius);
+          maxX = Math.max(maxX, c.x + e.radius);
+          minY = Math.min(minY, c.y - e.radius);
+          maxY = Math.max(maxY, c.y + e.radius);
+        }
+      }
+    }
+    if (Number.isFinite(minX)) {
+      return {
+        x: (minX + maxX) / 2,
+        y: (minY + maxY) / 2,
+        label: '几何中心',
+      };
+    }
+  }
+
+  return { x: 0, y: 0, label: '原点' };
+}
+
+export interface RotateEntitiesOptions {
+  /** Entity IDs to rotate; if empty/omitted, rotates all entities in the document */
+  entityIds?: EntityId[];
+  /** Rotation center in world coordinates (mm) */
+  pivot: { x: number; y: number };
+  /** Counter-clockwise rotation angle in degrees */
+  angleDeg: number;
+}
+
+export interface RotateEntitiesResult {
+  ok: boolean;
+  doc: CadDocument;
+  error?: string;
+  rotatedEntityCount: number;
+  rotatedPointCount: number;
+  /** Number of HORIZONTAL/VERTICAL constraints swapped at ±90° */
+  hvSwappedCount: number;
+  /** Number of HORIZONTAL/VERTICAL constraints converted at non-orthogonal angles */
+  hvConvertedFrom: number;
+  /** Number of relative PARALLEL/PERPENDICULAR constraints added to preserve rigid shape */
+  relativeAddedCount: number;
+}
+
+/**
+ * Rotate selected entities (or the entire sketch) rigidly around a pivot point by `angleDeg` (CCW).
+ *
+ * Parametric constraint preservation:
+ * - At multiples of 180°: HORIZONTAL/VERTICAL constraints remain intact.
+ * - At odd multiples of 90° (±90°, ±270°): HORIZONTAL ↔ VERTICAL swap cleanly, preserving DOF = 0.
+ * - At arbitrary angles (e.g. 30°, 45°): absolute HORIZONTAL/VERTICAL constraints on rotated lines
+ *   are automatically replaced with a minimal non-redundant set of relative PARALLEL/PERPENDICULAR
+ *   constraints so the part keeps its exact rigid shape without snapping back to world axes.
+ * - FIXED constraints on points other than the pivot update their anchor to the rotated position.
+ */
+export function rotateSketchEntities(
+  doc: CadDocument,
+  options: RotateEntitiesOptions
+): RotateEntitiesResult {
+  const { pivot, angleDeg } = options;
+  if (!Number.isFinite(angleDeg)) {
+    return {
+      ok: false,
+      doc,
+      error: '旋转角度无效，请输入有效数值。',
+      rotatedEntityCount: 0,
+      rotatedPointCount: 0,
+      hvSwappedCount: 0,
+      hvConvertedFrom: 0,
+      relativeAddedCount: 0,
+    };
+  }
+
+  const targetIds =
+    options.entityIds && options.entityIds.length > 0
+      ? options.entityIds.filter((id) => Boolean(doc.entities[id]))
+      : Object.keys(doc.entities);
+
+  if (targetIds.length === 0) {
+    return {
+      ok: false,
+      doc,
+      error: '当前没有可旋转的图元。',
+      rotatedEntityCount: 0,
+      rotatedPointCount: 0,
+      hvSwappedCount: 0,
+      hvConvertedFrom: 0,
+      relativeAddedCount: 0,
+    };
+  }
+
+  const wrapped360 = ((angleDeg % 360) + 360) % 360;
+  if (wrapped360 < 1e-6 || Math.abs(wrapped360 - 360) < 1e-6) {
+    return {
+      ok: true,
+      doc: cloneDocument(doc),
+      rotatedEntityCount: targetIds.length,
+      rotatedPointCount: 0,
+      hvSwappedCount: 0,
+      hvConvertedFrom: 0,
+      relativeAddedCount: 0,
+    };
+  }
+
+  const next = cloneDocument(doc);
+  const targetIdSet = new Set(targetIds);
+
+  // Collect all points belonging to the target entities
+  const targetPointIds = new Set<PointId>();
+  for (const eid of targetIds) {
+    const e = next.entities[eid];
+    if (!e) continue;
+    if (e.type === 'LINE') {
+      targetPointIds.add(e.p1);
+      targetPointIds.add(e.p2);
+    } else if (e.type === 'CIRCLE') {
+      targetPointIds.add(e.center);
+    } else {
+      targetPointIds.add(e.center);
+      targetPointIds.add(e.p1);
+      targetPointIds.add(e.p2);
+    }
+  }
+
+  const rad = (angleDeg * Math.PI) / 180;
+  const cosA = Math.cos(rad);
+  const sinA = Math.sin(rad);
+
+  // 1. Rotate all target points around pivot
+  for (const pid of targetPointIds) {
+    const pt = next.points[pid];
+    if (!pt) continue;
+    const dx = pt.x - pivot.x;
+    const dy = pt.y - pivot.y;
+    if (Math.hypot(dx, dy) < 1e-9) {
+      pt.x = pivot.x;
+      pt.y = pivot.y;
+    } else {
+      pt.x = pivot.x + dx * cosA - dy * sinA;
+      pt.y = pivot.y + dx * sinA + dy * cosA;
+    }
+  }
+
+  // 2. Update FIXED constraint anchors for rotated points and rotate dimension label offsets
+  for (const c of Object.values(next.constraints)) {
+    if (c.type === 'FIXED' && c.points && c.points.length > 0) {
+      const pid = c.points[0];
+      if (targetPointIds.has(pid) && next.points[pid]) {
+        c.fixedPos = { x: next.points[pid].x, y: next.points[pid].y };
+      }
+    }
+    if (c.labelOffset) {
+      const allEntsRotated =
+        c.entities.length > 0 && c.entities.every((eid) => targetIdSet.has(eid));
+      const allPtsRotated =
+        c.entities.length === 0 &&
+        Boolean(c.points?.length) &&
+        c.points!.every((pid) => targetPointIds.has(pid));
+      if (allEntsRotated || allPtsRotated) {
+        const ox = c.labelOffset.x;
+        const oy = c.labelOffset.y;
+        c.labelOffset = {
+          x: ox * cosA - oy * sinA,
+          y: ox * sinA + oy * cosA,
+        };
+      }
+    }
+  }
+
+  // 3. Handle absolute HORIZONTAL / VERTICAL constraints on rotated lines
+  const normMod180 = ((angleDeg % 180) + 180) % 180;
+  const isAligned180 = normMod180 < 1e-4 || Math.abs(normMod180 - 180) < 1e-4;
+  const isOrtho90 = Math.abs(normMod180 - 90) < 1e-4;
+
+  let hvSwappedCount = 0;
+  let hvConvertedFrom = 0;
+  let relativeAddedCount = 0;
+
+  if (isOrtho90) {
+    for (const c of Object.values(next.constraints)) {
+      if (
+        (c.type === 'HORIZONTAL' || c.type === 'VERTICAL') &&
+        c.entities.length === 1 &&
+        targetIdSet.has(c.entities[0])
+      ) {
+        c.type = c.type === 'HORIZONTAL' ? 'VERTICAL' : 'HORIZONTAL';
+        hvSwappedCount += 1;
+      }
+    }
+  } else if (!isAligned180) {
+    const hLines: EntityId[] = [];
+    const vLines: EntityId[] = [];
+    const toDelete: string[] = [];
+
+    for (const [cid, c] of Object.entries(next.constraints)) {
+      if (
+        (c.type === 'HORIZONTAL' || c.type === 'VERTICAL') &&
+        c.entities.length === 1 &&
+        targetIdSet.has(c.entities[0])
+      ) {
+        if (c.type === 'HORIZONTAL') {
+          if (!hLines.includes(c.entities[0])) hLines.push(c.entities[0]);
+        } else {
+          if (!vLines.includes(c.entities[0])) vLines.push(c.entities[0]);
+        }
+        toDelete.push(cid);
+      }
+    }
+
+    for (const cid of toDelete) {
+      delete next.constraints[cid];
+    }
+    hvConvertedFrom = toDelete.length;
+
+    // Preserve internal rigid shape via minimal non-redundant relative PARALLEL / PERPENDICULAR
+    const tryAddRelative = (type: 'PARALLEL' | 'PERPENDICULAR', e1: EntityId, e2: EntityId) => {
+      const check = checkCandidateConstraint(next, { type, entities: [e1, e2] });
+      if (check.allowed) {
+        addConstraintRecord(next, type, [e1, e2]);
+        relativeAddedCount += 1;
+      }
+    };
+
+    if (hLines.length >= 2) {
+      for (let i = 1; i < hLines.length; i++) {
+        tryAddRelative('PARALLEL', hLines[0], hLines[i]);
+      }
+    }
+    if (vLines.length >= 2) {
+      for (let i = 1; i < vLines.length; i++) {
+        tryAddRelative('PARALLEL', vLines[0], vLines[i]);
+      }
+    }
+    if (hLines.length >= 1 && vLines.length >= 1) {
+      tryAddRelative('PERPENDICULAR', hLines[0], vLines[0]);
+    }
+  }
+
+  const solved = solveDocument(next);
+  next.points = solved.points;
+  next.entities = solved.entities;
+
+  return {
+    ok: true,
+    doc: next,
+    rotatedEntityCount: targetIds.length,
+    rotatedPointCount: targetPointIds.size,
+    hvSwappedCount,
+    hvConvertedFrom,
+    relativeAddedCount,
+  };
+}
