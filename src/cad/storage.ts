@@ -5,7 +5,8 @@
 
 import { CadDocument, CadEntity, CadPoint, CadConstraint, CONSTRAINT_META } from './types';
 
-export const AUTOSAVE_STORAGE_KEY = 'cangou_cad_autosave_v1';
+export const AUTOSAVE_STORAGE_KEY = 'ecutcad_autosave_v1';
+const LEGACY_AUTOSAVE_STORAGE_KEY = 'cangou_cad_autosave_v1';
 export const AUTOSAVE_SCHEMA_VERSION = 1;
 export const SKETCH_LIBRARY_STORAGE_KEY = 'ecutcad_sketch_library_v1';
 export const SKETCH_LIBRARY_SCHEMA_VERSION = 1;
@@ -245,7 +246,10 @@ export function loadDocumentFromStorage(
 ): AutosavePayload | null {
   if (!storage) return null;
   try {
-    return parseAutosavePayload(storage.getItem(AUTOSAVE_STORAGE_KEY));
+    return (
+      parseAutosavePayload(storage.getItem(AUTOSAVE_STORAGE_KEY)) ??
+      parseAutosavePayload(storage.getItem(LEGACY_AUTOSAVE_STORAGE_KEY))
+    );
   } catch {
     return null;
   }
@@ -255,6 +259,7 @@ export function clearAutosaveStorage(storage: StorageLike | null = getBrowserSto
   if (!storage) return;
   try {
     storage.removeItem(AUTOSAVE_STORAGE_KEY);
+    storage.removeItem(LEGACY_AUTOSAVE_STORAGE_KEY);
   } catch {
     // Ignore storage removal errors
   }

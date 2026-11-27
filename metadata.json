@@ -1,6 +1,6 @@
 {
   "name": "eCutCAD — 二维参数化约束绘图系统",
-  "description": "面向机械与零件工程图的二维参数化约束绘图工作台，支持几何与尺寸约束求解、雅可比秩过约束拦截、倒角/倒圆角建模及图纸一键自动约束。",
+  "description": "eCutCAD 是面向机械与零件工程图的二维参数化约束绘图工作台，支持几何与尺寸约束求解、过约束拦截、布尔运算实时预览、自动约束、分层 SVG/DXF 导出及本地多草图管理。",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
