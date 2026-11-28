@@ -492,7 +492,14 @@ export function exportDocumentToSVG(
           const b1 = doc.points[e2.p1];
           const b2 = doc.points[e2.p2];
           if (a1 && a2 && b1 && b2) {
-            const geom = computeSegmentAngleGeometry(a1, a2, b1, b2, c.angleOrient);
+            const geom = computeSegmentAngleGeometry(
+              a1,
+              a2,
+              b1,
+              b2,
+              c.angleOrient,
+              Boolean(c.angleReflex)
+            );
             const len1 = dist(a1, a2);
             const len2 = dist(b1, b2);
             const maxSegLen = Math.max(len1, len2, 1);
@@ -570,8 +577,9 @@ export function exportDocumentToSVG(
               emitExtIfNeeded(a1, a2, p1ProjA, p1ProjB, arcPt1);
               emitExtIfNeeded(b1, b2, p2ProjA, p2ProjB, arcPt2);
 
+              const largeArcFlag = Math.abs(geom.delta) > Math.PI ? 1 : 0;
               dimLines.push(
-                `      <path d="M ${fmt(arcPt1.x)} ${fmt(arcPt1.y)} A ${fmt(arcRPx)} ${fmt(arcRPx)} 0 0 ${sweepFlag} ${fmt(arcPt2.x)} ${fmt(arcPt2.y)}" fill="none" stroke="${dimColor}" stroke-width="1" />`
+                `      <path d="M ${fmt(arcPt1.x)} ${fmt(arcPt1.y)} A ${fmt(arcRPx)} ${fmt(arcRPx)} 0 ${largeArcFlag} ${sweepFlag} ${fmt(arcPt2.x)} ${fmt(arcPt2.y)}" fill="none" stroke="${dimColor}" stroke-width="1" />`
               );
               dimLines.push(
                 `      ${buildArrowPolygon(arcPt1.x, arcPt1.y, sAng1 - stepSign * (Math.PI / 2), dimColor)}`

@@ -1163,8 +1163,13 @@ export function validateDimensionValueChange(
   if (!Number.isFinite(newValue) || newValue <= 0.1) {
     return { ok: false, error: '尺寸数值必须大于 0.1。' };
   }
-  if (existing.type === 'ANGLE' && (newValue <= 0.5 || newValue >= 179.5)) {
-    return { ok: false, error: '角度约束必须在 0.5° 至 179.5° 之间。' };
+  if (existing.type === 'ANGLE') {
+    if (newValue <= 0.5 || newValue >= 359.5 || (newValue >= 179.5 && newValue <= 180.5)) {
+      return {
+        ok: false,
+        error: '角度约束必须在 0.5° 至 179.5°（内角/补角）或 180.5° 至 359.5°（反向角）之间。',
+      };
+    }
   }
 
   let frozenAngleOrient = existing.angleOrient;
@@ -1182,6 +1187,9 @@ export function validateDimensionValueChange(
     }
   }
 
+  const nextAngleReflex =
+    existing.type === 'ANGLE' ? newValue > 180 : existing.angleReflex;
+
   const nextDoc: CadDocument = {
     ...doc,
     constraints: {
@@ -1190,6 +1198,7 @@ export function validateDimensionValueChange(
         ...existing,
         value: newValue,
         ...(frozenAngleOrient ? { angleOrient: frozenAngleOrient } : {}),
+        ...(existing.type === 'ANGLE' ? { angleReflex: nextAngleReflex } : {}),
       },
     },
   };

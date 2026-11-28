@@ -81,6 +81,11 @@ export interface CadConstraint {
    * physical segments rather than following arbitrary endpoint drawing directions.
    */
   angleOrient?: [1 | -1, 1 | -1];
+  /**
+   * For ANGLE constraints: when true, annotates the reflex (reverse / major-arc) angle
+   * (360° - minorAngle ∈ (180°, 360°)) sweeping the opposite way around the corner vertex.
+   */
+  angleReflex?: boolean;
   /** Optional explicit anchor coordinates for FIXED constraint */
   fixedPos?: { x: number; y: number };
   /** Marked true when created by Auto-Constrain engine */

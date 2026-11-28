@@ -1309,7 +1309,14 @@ test('Over-constraint interception blocks HORIZONTAL+VERTICAL on a single line, 
   );
 });
 
-import { computeDefaultRotatePivot, rotateSketchEntities } from './operations';
+import {
+  analyzeAngleConstraintVisual,
+  computeDefaultRotatePivot,
+  findVisualMismatchAngleConstraints,
+  rotateSketchEntities,
+  switchAngleConstraintMode,
+} from './operations';
+import { ANGLE_FLIP_SHORTCUT } from './shortcuts';
 
 test('Rotate tool rigidly rotates the fully-constrained L-bracket around its fixed datum and preserves parametric integrity', () => {
   const bracket = buildParametricBracket();
@@ -1398,6 +1405,143 @@ test('Rotate tool rigidly rotates the fully-constrained L-bracket around its fix
   assert.ok(Math.hypot(partRes.doc.points[a2].x - 0, partRes.doc.points[a2].y - 50) < 1e-5);
   assert.ok(Math.hypot(partRes.doc.points[b2].x - 50, partRes.doc.points[b2].y - 100) < 1e-5);
 });
+
+test('ANGLE supplementary & reflex mode switching, visual mismatch detection, reflex driving/SVG export, and shortcut disjointness', () => {
+  // 0. Shortcut 'I' must be strictly disjoint from all tool & constraint shortcuts
+  const allExistingKeys = new Set<string>([
+    ...Object.values(TOOL_SHORTCUTS),
+    ...Object.values(CONSTRAINT_SHORTCUTS).filter((s): s is string => Boolean(s)),
+  ]);
+  assert.equal(ANGLE_FLIP_SHORTCUT, 'I');
+  assert.equal(allExistingKeys.has(ANGLE_FLIP_SHORTCUT), false, 'ANGLE_FLIP_SHORTCUT must not collide with any tool or constraint key');
+
+  // 1. Reflex arc geometry computation on a 150° obtuse corner -> 210° major arc
+  const a1 = { x: 0, y: 0 };
+  const a2 = { x: 100, y: 0 };
+  const b1 = { x: 100, y: 0 };
+  const b2 = {
+    x: 100 + 50 * Math.cos((30 * Math.PI) / 180),
+    y: 50 * Math.sin((30 * Math.PI) / 180),
+  };
+  const gInterior = computeSegmentAngleGeometry(a1, a2, b1, b2);
+  const gReflex = computeSegmentAngleGeometry(a1, a2, b1, b2, gInterior.orient, true);
+  assert.ok(Math.abs(gInterior.angleDeg - 150) < 1e-5);
+  assert.equal(gInterior.isReflex, false);
+  assert.ok(Math.abs(gReflex.angleDeg - 210) < 1e-5, `Expected reflex 210°, got ${gReflex.angleDeg}`);
+  assert.equal(gReflex.isReflex, true);
+  assert.ok(Math.abs(gReflex.delta) > Math.PI, 'Reflex arc sweep |delta| must exceed PI');
+
+  // 2. Build a 150° corner document with fixed L1 & fixed length L2
+  const doc = createEmptyDocument('angle-mode-switch');
+  const p1 = addPoint(doc, a1.x, a1.y, true);
+  const p2 = addPoint(doc, a2.x, a2.y, true);
+  const p3 = addPoint(doc, b2.x, b2.y);
+  const l1 = addLine(doc, p1, p2);
+  const l2 = addLine(doc, p2, p3);
+  addConstraintRecord(doc, 'FIXED', [], { points: [p1], fixedPos: a1 });
+  addConstraintRecord(doc, 'FIXED', [], { points: [p2], fixedPos: a2 });
+  addConstraintRecord(doc, 'DISTANCE', [l2.id], { value: 50 });
+
+  const addRes = tryAddConstraint(doc, {
+    type: 'ANGLE',
+    entities: [l1.id, l2.id],
+    value: 150,
+    angleOrient: gInterior.orient,
+  });
+  assert.equal(addRes.check.allowed, true);
+  const cid = addRes.addedConstraint!.id;
+
+  // Initially in INTERIOR mode -> no visual mismatch
+  const infoInit = analyzeAngleConstraintVisual(addRes.doc, cid)!;
+  assert.equal(infoInit.mode, 'INTERIOR');
+  assert.equal(infoInit.visualMismatch, false);
+  assert.ok(Math.abs(infoInit.naturalInteriorDeg - 150) < 0.1);
+  assert.ok(Math.abs(infoInit.supplementaryDeg - 30) < 0.1);
+  assert.ok(Math.abs(infoInit.reflexDeg - 210) < 0.1);
+  assert.equal(findVisualMismatchAngleConstraints(addRes.doc).length, 0);
+
+  // 3. Switch to SUPPLEMENTARY -> 30.0° without moving P3, and visual mismatch detector flags it!
+  const toSupp = switchAngleConstraintMode(addRes.doc, cid, 'SUPPLEMENTARY');
+  assert.equal(toSupp.ok, true, toSupp.error);
+  assert.equal(toSupp.nextMode, 'SUPPLEMENTARY');
+  assert.ok(Math.abs((toSupp.nextValue ?? 0) - 30) < 0.1);
+  assert.ok(
+    Math.hypot(toSupp.doc.points[p3].x - b2.x, toSupp.doc.points[p3].y - b2.y) < 1e-4,
+    'Switching to supplementary angle must NOT move sketch geometry'
+  );
+  const infoSupp = analyzeAngleConstraintVisual(toSupp.doc, cid)!;
+  assert.equal(infoSupp.mode, 'SUPPLEMENTARY');
+  assert.equal(infoSupp.visualMismatch, true, '30° annotation on a 150° physical corner must trigger visualMismatch');
+  const mismatches = findVisualMismatchAngleConstraints(toSupp.doc);
+  assert.equal(mismatches.length, 1);
+  assert.equal(mismatches[0].constraintId, cid);
+
+  // 4. One-click invert (SUPPLEMENTARY toggle or INTERIOR) restores 150.0° and clears mismatch
+  const backInterior = switchAngleConstraintMode(toSupp.doc, cid, 'SUPPLEMENTARY');
+  assert.equal(backInterior.ok, true);
+  assert.equal(backInterior.nextMode, 'INTERIOR');
+  assert.ok(Math.abs((backInterior.nextValue ?? 0) - 150) < 0.1);
+  assert.equal(findVisualMismatchAngleConstraints(backInterior.doc).length, 0);
+
+  // 5. Switch to REFLEX -> 210.0° major arc without moving geometry (works directly from both INTERIOR and SUPPLEMENTARY!)
+  const toReflexFromSupp = switchAngleConstraintMode(toSupp.doc, cid, 'REFLEX');
+  assert.equal(toReflexFromSupp.ok, true, toReflexFromSupp.error);
+  assert.equal(toReflexFromSupp.nextMode, 'REFLEX');
+  assert.ok(Math.abs((toReflexFromSupp.nextValue ?? 0) - 210) < 0.1);
+
+  const toReflex = switchAngleConstraintMode(backInterior.doc, cid, 'REFLEX');
+  assert.equal(toReflex.ok, true, toReflex.error);
+  assert.equal(toReflex.nextMode, 'REFLEX');
+  assert.ok(Math.abs((toReflex.nextValue ?? 0) - 210) < 0.1);
+  assert.equal(toReflex.doc.constraints[cid].angleReflex, true);
+  assert.ok(Math.hypot(toReflex.doc.points[p3].x - b2.x, toReflex.doc.points[p3].y - b2.y) < 1e-4);
+  assert.equal(analyzeAngleConstraintVisual(toReflex.doc, cid)?.mode, 'REFLEX');
+  assert.equal(analyzeAngleConstraintVisual(toReflex.doc, cid)?.visualMismatch, false);
+
+  // SVG export of 210° reflex angle uses large-arc-flag = 1 and archive shows 210.0°
+  const solvedReflex = solveDocument(toReflex.doc);
+  assert.equal(solvedReflex.converged, true);
+  assert.ok(solvedReflex.maxResidual < 1e-4);
+  const svgReflex = exportDocumentToSVG(toReflex.doc, solvedReflex);
+  assert.ok(svgReflex.svg.includes('data-value="210.0°"'), 'SVG should label 210.0° reflex angle');
+  assert.ok(
+    /A [-\d.]+ [-\d.]+ 0 1 [01]/.test(svgReflex.svg),
+    'SVG reflex arc path must set large-arc-flag = 1'
+  );
+  const archiveReflex = buildEngineeringArchiveReport(toReflex.doc, solvedReflex);
+  const reflexRow = archiveReflex.constraints.find((r) => r.type === 'ANGLE');
+  assert.ok(reflexRow?.actualValue.includes('210.0°'), `Expected archive actualValue 210.0°, got ${reflexRow?.actualValue}`);
+
+  // 6. Driving a reflex angle value (210° -> 240°) smoothly adjusts physical interior corner to 120°
+  const edit240 = validateDimensionValueChange(toReflex.doc, cid, 240);
+  assert.equal(edit240.ok, true, edit240.error);
+  assert.equal(edit240.solvedDoc!.constraints[cid].angleReflex, true);
+  const after240 = computeSegmentAngleGeometry(
+    edit240.solvedDoc!.points[p1],
+    edit240.solvedDoc!.points[p2],
+    edit240.solvedDoc!.points[p2],
+    edit240.solvedDoc!.points[p3]
+  );
+  assert.ok(Math.abs(after240.angleDeg - 120) < 0.2, `Expected interior 120° for 240° reflex, got ${after240.angleDeg}`);
+
+  // Editing an interior 150° directly to 220° automatically activates reflex mode
+  const edit220 = validateDimensionValueChange(backInterior.doc, cid, 220);
+  assert.equal(edit220.ok, true, edit220.error);
+  assert.equal(edit220.solvedDoc!.constraints[cid].angleReflex, true);
+
+  // 7. Legacy unoriented ANGLE constraint storing 30° on a 150° corner is detected as visualMismatch
+  const legacyDoc = createEmptyDocument('legacy-angle-mismatch');
+  const lp1 = addPoint(legacyDoc, a1.x, a1.y, true);
+  const lp2 = addPoint(legacyDoc, a2.x, a2.y, true);
+  const lp3 = addPoint(legacyDoc, b2.x, b2.y);
+  const ll1 = addLine(legacyDoc, lp1, lp2);
+  const ll2 = addLine(legacyDoc, lp2, lp3);
+  const legacyC = addConstraintRecord(legacyDoc, 'ANGLE', [ll1.id, ll2.id], { value: 30 });
+  const legacyInfo = analyzeAngleConstraintVisual(legacyDoc, legacyC.id)!;
+  assert.equal(legacyInfo.visualMismatch, true, 'Legacy 30° on 150° physical corner must be detected as visualMismatch');
+  assert.ok(Math.abs(legacyInfo.naturalInteriorDeg - 150) < 0.1);
+});
+
 
 
 

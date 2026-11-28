@@ -16,6 +16,7 @@ import {
   RotateCcw,
   RotateCw,
   Check,
+  AlertTriangle,
 } from 'lucide-react';
 import {
   BOOLEAN_OP_META,
@@ -40,7 +41,14 @@ import {
 import { computeConstraintMarkers, MarkerCategory } from '../cad/constraintMarkers';
 import { computeDocumentBounds } from '../cad/document';
 import { computeSegmentAngleGeometry, dist, dot, pointToSegmentDist, Vec2 } from '../cad/math';
-import { computeDefaultRotatePivot, RotatePivotInfo } from '../cad/operations';
+import {
+  analyzeAngleConstraintVisual,
+  AngleSwitchAction,
+  computeDefaultRotatePivot,
+  findVisualMismatchAngleConstraints,
+  RotatePivotInfo,
+} from '../cad/operations';
+import { ANGLE_FLIP_SHORTCUT } from '../cad/shortcuts';
 import { computeSmartRecommendations } from '../cad/smartRecommendations';
 import {
   ArcEntity,
@@ -50,6 +58,7 @@ import {
   CircleEntity,
   CONSTRAINT_META,
   ConstraintId,
+  ConstraintType,
   DofLevel,
   EntityId,
   LineEntity,
@@ -118,6 +127,7 @@ interface CadCanvasProps {
   onDimensionToolPick: (entityId: EntityId) => void;
   onDragPoints: (targets: { pointId: PointId; x: number; y: number }[], isEnd: boolean) => void;
   onEditDimensionValue: (constraintId: ConstraintId, newValue: number) => void;
+  onSwitchAngleMode: (constraintId: ConstraintId, action: AngleSwitchAction) => void;
   onApplySmartConstraint: (candidate: Omit<CadConstraint, 'id'>) => void;
   booleanOp: BooleanOpType;
   onChangeBooleanOp: (op: BooleanOpType) => void;
@@ -195,6 +205,7 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
   onDimensionToolPick,
   onDragPoints,
   onEditDimensionValue,
+  onSwitchAngleMode,
   onApplySmartConstraint,
   booleanOp,
   onChangeBooleanOp,
@@ -220,6 +231,11 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
     [doc, constraintFilter]
   );
 
+  const mismatchedAngles = useMemo(
+    () => findVisualMismatchAngleConstraints(doc),
+    [doc]
+  );
+
   const [hoveredEntityId, setHoveredEntityId] = useState<EntityId | null>(null);
   const [hoveredPointId, setHoveredPointId] = useState<PointId | null>(null);
   const [hoveredMarkerTip, setHoveredMarkerTip] = useState<{
@@ -243,6 +259,7 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
   // Inline dimension editor popover state
   const [inlineDim, setInlineDim] = useState<{
     constraintId: ConstraintId;
+    constraintType: ConstraintType;
     sx: number;
     sy: number;
     value: string;
@@ -1268,21 +1285,46 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
         sx: number,
         sy: number,
         text: string,
-        isHi: boolean
+        isHi: boolean,
+        accent: 'DEFAULT' | 'MISMATCH' | 'REFLEX' = 'DEFAULT'
       ) => {
         ctx.save();
         ctx.font = '600 11px "IBM Plex Mono", monospace';
         const tw = ctx.measureText(text).width + 12;
         const th = 19;
-        ctx.fillStyle = filterIsDimensional ? '#F5F3FF' : isHi ? '#FEF3C7' : '#FFFFFF';
-        ctx.strokeStyle = filterIsDimensional ? '#7C3AED' : isHi ? '#D97706' : '#CBD5E1';
-        ctx.lineWidth = filterIsDimensional ? 1.4 : 1;
+        if (filterIsDimensional) {
+          ctx.fillStyle = '#F5F3FF';
+          ctx.strokeStyle = '#7C3AED';
+          ctx.lineWidth = 1.4;
+        } else if (isHi) {
+          ctx.fillStyle = '#FEF3C7';
+          ctx.strokeStyle = '#D97706';
+          ctx.lineWidth = 1.3;
+        } else if (accent === 'MISMATCH') {
+          ctx.fillStyle = '#FFFBEB';
+          ctx.strokeStyle = '#D97706';
+          ctx.lineWidth = 1.3;
+        } else if (accent === 'REFLEX') {
+          ctx.fillStyle = '#EEF2FF';
+          ctx.strokeStyle = '#6366F1';
+          ctx.lineWidth = 1.1;
+        } else {
+          ctx.fillStyle = '#FFFFFF';
+          ctx.strokeStyle = '#CBD5E1';
+          ctx.lineWidth = 1;
+        }
         ctx.beginPath();
         ctx.roundRect(sx - tw / 2, sy - th / 2, tw, th, 3);
         ctx.fill();
         ctx.stroke();
 
-        ctx.fillStyle = filterIsDimensional ? '#5B21B6' : isHi ? '#92400E' : '#0F172A';
+        ctx.fillStyle = filterIsDimensional
+          ? '#5B21B6'
+          : isHi || accent === 'MISMATCH'
+            ? '#B45309'
+            : accent === 'REFLEX'
+              ? '#3730A3'
+              : '#0F172A';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(text, sx, sy + 0.5);
@@ -1409,7 +1451,31 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
             const b1 = doc.points[e2.p1];
             const b2 = doc.points[e2.p2];
             if (a1 && a2 && b1 && b2) {
-              const geom = computeSegmentAngleGeometry(a1, a2, b1, b2, c.angleOrient);
+              const geom = computeSegmentAngleGeometry(
+                a1,
+                a2,
+                b1,
+                b2,
+                c.angleOrient,
+                Boolean(c.angleReflex)
+              );
+              const angleInfo = analyzeAngleConstraintVisual(doc, c.id);
+              const isMismatch = Boolean(angleInfo?.visualMismatch);
+              const angleAccent: 'DEFAULT' | 'MISMATCH' | 'REFLEX' = isMismatch
+                ? 'MISMATCH'
+                : geom.isReflex
+                  ? 'REFLEX'
+                  : 'DEFAULT';
+              const arcColor = filterIsDimensional
+                ? '#7C3AED'
+                : isHi || isMismatch
+                  ? '#D97706'
+                  : geom.isReflex
+                    ? '#4F46E5'
+                    : dimColor;
+              const angleBoxLabel = isMismatch
+                ? `⇄ ${c.value.toFixed(1)}°`
+                : `${c.value.toFixed(1)}°`;
               const len1 = dist(a1, a2);
               const len2 = dist(b1, b2);
               const maxSegLen = Math.max(len1, len2, 1);
@@ -1466,8 +1532,8 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
                 const arcPt2 = worldToScreen(arcPt2World.x, arcPt2World.y);
 
                 ctx.save();
-                ctx.strokeStyle = dimColor;
-                ctx.lineWidth = isHi ? 1.5 : 1;
+                ctx.strokeStyle = arcColor;
+                ctx.lineWidth = isHi || isMismatch ? 1.5 : geom.isReflex ? 1.25 : 1;
 
                 // Subtle extension lines if the arc touches outside a finite segment's span
                 const drawExtensionIfNeeded = (
@@ -1496,26 +1562,33 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
                 drawExtensionIfNeeded(a1, a2, p1ProjA, p1ProjB, arcPt1);
                 drawExtensionIfNeeded(b1, b2, p2ProjA, p2ProjB, arcPt2);
 
-                // Angular dimension arc
+                // Angular dimension arc (minor or reflex major arc)
                 ctx.beginPath();
                 ctx.arc(sv.x, sv.y, arcRPx, sAng1, sAng2, anticlockwise);
                 ctx.stroke();
 
-                // Dual arrowheads pointing cleanly into each physical ray
-                drawArrow(arcPt1.x, arcPt1.y, sAng1 - stepSign * (Math.PI / 2), dimColor);
-                drawArrow(arcPt2.x, arcPt2.y, sAng2 + stepSign * (Math.PI / 2), dimColor);
+                // Dual arrowheads pointing cleanly into each ray
+                drawArrow(arcPt1.x, arcPt1.y, sAng1 - stepSign * (Math.PI / 2), arcColor);
+                drawArrow(arcPt2.x, arcPt2.y, sAng2 + stepSign * (Math.PI / 2), arcColor);
                 ctx.restore();
 
                 // Place angle box along the physical angle bisector
                 const chordPx = 2 * arcRPx * Math.sin(Math.abs(geom.delta) / 2);
-                const labelRPx = chordPx >= 46 ? arcRPx : arcRPx + 18;
+                const labelRPx = geom.isReflex || chordPx >= 46 ? arcRPx : arcRPx + 18;
                 const labelX = sv.x + labelRPx * Math.cos(-geom.midAng);
                 const labelY = sv.y + labelRPx * Math.sin(-geom.midAng);
-                drawDimBox(c, labelX, labelY, `${c.value.toFixed(1)}°`, isHi);
+                drawDimBox(c, labelX, labelY, angleBoxLabel, isHi, angleAccent);
               } else {
                 const m1 = worldToScreen((a1.x + a2.x) / 2, (a1.y + a2.y) / 2);
                 const m2 = worldToScreen((b1.x + b2.x) / 2, (b1.y + b2.y) / 2);
-                drawDimBox(c, (m1.x + m2.x) / 2, (m1.y + m2.y) / 2, `${c.value.toFixed(1)}°`, isHi);
+                drawDimBox(
+                  c,
+                  (m1.x + m2.x) / 2,
+                  (m1.y + m2.y) / 2,
+                  angleBoxLabel,
+                  isHi,
+                  angleAccent
+                );
               }
             }
           }
@@ -2237,6 +2310,7 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
           const unit = c.type === 'ANGLE' ? '°' : 'mm';
           setInlineDim({
             constraintId: c.id,
+            constraintType: c.type,
             sx,
             sy,
             value: c.value.toFixed(1),
@@ -2468,6 +2542,7 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
         if (c && c.value !== undefined) {
           setInlineDim({
             constraintId: c.id,
+            constraintType: c.type,
             sx,
             sy,
             value: c.value.toFixed(1),
@@ -3291,44 +3366,174 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
         </div>
       )}
 
-      {/* Inline Dimension Value Popover on Canvas */}
-      {inlineDim && (
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            const val = parseFloat(inlineDim.value);
-            if (Number.isFinite(val) && val > 0) {
-              onEditDimensionValue(inlineDim.constraintId, val);
-            }
-            setInlineDim(null);
-          }}
-          style={{
-            left: Math.min(Math.max(inlineDim.sx - 80, 12), size.width - 190),
-            top: Math.min(Math.max(inlineDim.sy - 46, 12), size.height - 60),
-          }}
-          className="absolute z-30 bg-white border border-slate-300 shadow-lg rounded-md px-2.5 py-2 flex items-center gap-1.5"
+      {/* Floating Angle Visual Mismatch Detection Banner */}
+      {mismatchedAngles.length > 0 && (
+        <div
+          data-testid="angle-mismatch-banner"
+          className={`absolute left-1/2 -translate-x-1/2 z-20 flex items-center gap-2.5 px-3 py-2 bg-amber-50/95 backdrop-blur-sm border border-amber-300 shadow-md rounded-md text-xs text-amber-950 max-w-[92%] ${
+            tool === 'BOOLEAN' || tool === 'ROTATE' ? 'top-14' : 'bottom-12'
+          }`}
         >
-          <span className="text-[11px] font-medium text-slate-600 whitespace-nowrap">
-            {inlineDim.label}
+          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+          <span className="truncate">
+            检测到角度视觉偏差：实体夹角约{' '}
+            <strong className="font-mono">{mismatchedAngles[0].naturalInteriorDeg.toFixed(1)}°</strong>
+            ，当前标注{' '}
+            <strong className="font-mono">{mismatchedAngles[0].currentDeg.toFixed(1)}°</strong>
+            （补角侧）
           </span>
-          <input
-            type="number"
-            step="0.5"
-            autoFocus
-            aria-label="修改驱动尺寸数值"
-            value={inlineDim.value}
-            onChange={(e) => setInlineDim({ ...inlineDim, value: e.target.value })}
-            className="w-20 px-1.5 py-0.5 text-xs font-mono tabular-nums border border-blue-500 rounded text-slate-900 focus:outline-none"
-          />
-          <span className="text-[11px] font-mono text-slate-500">{inlineDim.unit}</span>
           <button
-            type="submit"
-            className="px-2 py-0.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded cursor-pointer"
+            type="button"
+            data-testid="angle-mismatch-flip-btn"
+            onClick={() => onSwitchAngleMode(mismatchedAngles[0].constraintId, 'INTERIOR')}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-700 text-white font-semibold whitespace-nowrap transition-colors cursor-pointer"
           >
-            确定
+            <ArrowLeftRight className="w-3.5 h-3.5" />
+            反转标注方向 ({mismatchedAngles[0].naturalInteriorDeg.toFixed(1)}°) [{ANGLE_FLIP_SHORTCUT}]
           </button>
-        </form>
+          <button
+            type="button"
+            data-testid="angle-mismatch-reflex-btn"
+            onClick={() => onSwitchAngleMode(mismatchedAngles[0].constraintId, 'REFLEX')}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white hover:bg-indigo-50 border border-amber-300 text-indigo-800 font-medium whitespace-nowrap transition-colors cursor-pointer"
+          >
+            <RotateCcw className="w-3 h-3" />
+            反向角 ({(360 - mismatchedAngles[0].naturalInteriorDeg).toFixed(1)}°)
+          </button>
+        </div>
       )}
+
+      {/* Inline Dimension Value Popover on Canvas */}
+      {inlineDim && (() => {
+        const inlineAngleInfo =
+          inlineDim.constraintType === 'ANGLE'
+            ? analyzeAngleConstraintVisual(doc, inlineDim.constraintId)
+            : null;
+        const popW = inlineAngleInfo ? 286 : 190;
+        const popH = inlineAngleInfo ? (inlineAngleInfo.visualMismatch ? 120 : 88) : 60;
+        return (
+          <form
+            data-testid="inline-dim-popover"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const val = parseFloat(inlineDim.value);
+              if (Number.isFinite(val) && val > 0) {
+                onEditDimensionValue(inlineDim.constraintId, val);
+              }
+              setInlineDim(null);
+            }}
+            style={{
+              left: Math.min(Math.max(inlineDim.sx - popW / 2, 12), Math.max(12, size.width - popW - 12)),
+              top: Math.min(Math.max(inlineDim.sy - 46, 12), Math.max(12, size.height - popH - 12)),
+            }}
+            className="absolute z-30 bg-white border border-slate-300 shadow-lg rounded-md px-2.5 py-2 flex flex-col gap-1.5"
+          >
+            <div className="flex items-center gap-1.5">
+              <span className="text-[11px] font-medium text-slate-600 whitespace-nowrap">
+                {inlineDim.label}
+              </span>
+              <input
+                type="number"
+                step="0.5"
+                autoFocus
+                aria-label="修改驱动尺寸数值"
+                value={inlineDim.value}
+                onChange={(e) => setInlineDim({ ...inlineDim, value: e.target.value })}
+                className="w-20 px-1.5 py-0.5 text-xs font-mono tabular-nums border border-blue-500 rounded text-slate-900 focus:outline-none"
+              />
+              <span className="text-[11px] font-mono text-slate-500">{inlineDim.unit}</span>
+              <button
+                type="submit"
+                className="px-2 py-0.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded cursor-pointer"
+              >
+                确定
+              </button>
+              <button
+                type="button"
+                aria-label="关闭尺寸编辑"
+                onClick={() => setInlineDim(null)}
+                className="p-0.5 text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {inlineAngleInfo && (
+              <>
+                {inlineAngleInfo.visualMismatch && (
+                  <div className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-amber-50 border border-amber-200 text-[11px] text-amber-900">
+                    <span className="whitespace-nowrap">
+                      实体夹角约 {inlineAngleInfo.naturalInteriorDeg.toFixed(1)}°
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="inline-angle-fix-mismatch"
+                      onClick={() => {
+                        onSwitchAngleMode(inlineDim.constraintId, 'INTERIOR');
+                        setInlineDim((prev) =>
+                          prev ? { ...prev, value: inlineAngleInfo.naturalInteriorDeg.toFixed(1) } : null
+                        );
+                      }}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-600 hover:bg-amber-700 text-white font-semibold whitespace-nowrap cursor-pointer"
+                    >
+                      <ArrowLeftRight className="w-3 h-3" />
+                      反转修正 ({ANGLE_FLIP_SHORTCUT})
+                    </button>
+                  </div>
+                )}
+
+                <div className="flex items-center gap-1.5 pt-0.5 border-t border-slate-100">
+                  <button
+                    type="button"
+                    data-testid="inline-angle-supplementary"
+                    onClick={() => {
+                      const nextVal =
+                        inlineAngleInfo.mode === 'SUPPLEMENTARY'
+                          ? inlineAngleInfo.naturalInteriorDeg
+                          : inlineAngleInfo.supplementaryDeg;
+                      onSwitchAngleMode(inlineDim.constraintId, 'SUPPLEMENTARY');
+                      setInlineDim((prev) => (prev ? { ...prev, value: nextVal.toFixed(1) } : null));
+                    }}
+                    className={`flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 text-[11px] rounded border transition-colors cursor-pointer whitespace-nowrap ${
+                      inlineAngleInfo.mode === 'SUPPLEMENTARY'
+                        ? 'bg-amber-50 border-amber-300 text-amber-800 font-medium'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:border-blue-300 hover:text-blue-700'
+                    }`}
+                  >
+                    <ArrowLeftRight className="w-3 h-3" />
+                    {inlineAngleInfo.mode === 'SUPPLEMENTARY'
+                      ? `切回内角 (${ANGLE_FLIP_SHORTCUT})`
+                      : `补角 ${inlineAngleInfo.supplementaryDeg.toFixed(1)}° (${ANGLE_FLIP_SHORTCUT})`}
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="inline-angle-reflex"
+                    onClick={() => {
+                      const nextVal =
+                        inlineAngleInfo.mode === 'REFLEX'
+                          ? inlineAngleInfo.naturalInteriorDeg
+                          : inlineAngleInfo.reflexDeg;
+                      onSwitchAngleMode(inlineDim.constraintId, 'REFLEX');
+                      setInlineDim((prev) => (prev ? { ...prev, value: nextVal.toFixed(1) } : null));
+                    }}
+                    className={`flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 text-[11px] rounded border transition-colors cursor-pointer whitespace-nowrap ${
+                      inlineAngleInfo.mode === 'REFLEX'
+                        ? 'bg-indigo-50 border-indigo-300 text-indigo-800 font-medium'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:border-indigo-300 hover:text-indigo-700'
+                    }`}
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    {inlineAngleInfo.mode === 'REFLEX'
+                      ? `切回内角 (Shift+${ANGLE_FLIP_SHORTCUT})`
+                      : `反向角 ${inlineAngleInfo.reflexDeg.toFixed(1)}°`}
+                  </button>
+                </div>
+              </>
+            )}
+          </form>
+        );
+      })()}
 
       {/* Bottom-left Coordinate & Legend Bar */}
       <div className="absolute bottom-3 left-3 flex items-center gap-3 px-2.5 py-1 bg-white/95 border border-slate-200 rounded text-[11px] font-mono tabular-nums text-slate-600 pointer-events-none">

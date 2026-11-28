@@ -29,9 +29,15 @@
  * - E: 相等 (EQUAL — 2 lines or 2 rounds)
  * - J: 重合 / 连接 (COINCIDENT / Join — 2 points)
  * - X: 固定 (FIXED — 1 point or 1 entity)
+ *
+ * Angle Annotation Direction Shortcut (disjoint from all 21 keys above):
+ * - I: 反转角度标注方向 / 切换补角 (180° - θ)
+ * - Shift+I: 切换反向角 / 外优角 (360° - θ)
  */
 
 import { CadDocument, ConstraintType, EntityId, PointId, ToolMode } from './types';
+
+export const ANGLE_FLIP_SHORTCUT = 'I';
 
 export const TOOL_SHORTCUTS: Record<ToolMode, string> = {
   SELECT: 'S',

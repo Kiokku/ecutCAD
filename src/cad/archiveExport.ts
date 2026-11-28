@@ -206,7 +206,14 @@ function computeConstraintActualValue(
       const b1 = doc.points[l2.p1];
       const b2 = doc.points[l2.p2];
       if (a1 && a2 && b1 && b2) {
-        const deg = computeSegmentAngleGeometry(a1, a2, b1, b2, c.angleOrient).angleDeg;
+        const deg = computeSegmentAngleGeometry(
+          a1,
+          a2,
+          b1,
+          b2,
+          c.angleOrient,
+          Boolean(c.angleReflex)
+        ).angleDeg;
         return { actualNum: deg, unit: '°', display: `${formatNum(deg, 1)}°` };
       }
     }

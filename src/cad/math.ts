@@ -88,16 +88,18 @@ export interface SegmentAngleGeometry {
   u1: Vec2;
   /** Unit ray from vertex along physical segment 2 */
   u2: Vec2;
-  /** Physical interior angle in degrees in [0, 180] */
+  /** Physical interior angle (or reflex angle in [180, 360] when isReflex=true) in degrees */
   angleDeg: number;
   /** World-space angle (radians, Y-up) of u1 */
   ang1: number;
   /** World-space angle (radians, Y-up) of u2 */
   ang2: number;
-  /** Signed shortest sweep from ang1 to ang2 in (-PI, PI]; |delta| = angleDeg in radians */
+  /** Signed sweep from ang1 to ang2; |delta| = angleDeg in radians (in (-PI, PI] or (-2PI, -PI]/[PI, 2PI) for reflex) */
   delta: number;
   /** World-space angle (radians, Y-up) of the angle bisector */
   midAng: number;
+  /** Whether this geometry represents the reflex (360° - minor) major-arc sweep */
+  isReflex: boolean;
 }
 
 /**
@@ -109,14 +111,17 @@ export interface SegmentAngleGeometry {
  * each segment's physical midpoint, making the result 100% invariant to endpoint reversal.
  *
  * When `forcedOrient` is supplied (stored on an ANGLE constraint), those exact ray signs
- * are preserved so editing the angle across 90° smoothly drives the same physical corner.
+ * are preserved so editing the angle across 90° smoothly drives the same physical corner,
+ * or flipping one sign annotates the supplementary angle (180° - θ).
+ * When `reflex` is true, sweeps the reverse major arc (360° - θ ∈ [180°, 360°]).
  */
 export function computeSegmentAngleGeometry(
   a1: Vec2,
   a2: Vec2,
   b1: Vec2,
   b2: Vec2,
-  forcedOrient?: [1 | -1, 1 | -1]
+  forcedOrient?: [1 | -1, 1 | -1],
+  reflex = false
 ): SegmentAngleGeometry {
   const d1 = normalize({ x: a2.x - a1.x, y: a2.y - a1.y });
   const d2 = normalize({ x: b2.x - b1.x, y: b2.y - b1.y });
@@ -161,12 +166,20 @@ export function computeSegmentAngleGeometry(
 
   const u1: Vec2 = { x: s1 * d1.x, y: s1 * d1.y };
   const u2: Vec2 = { x: s2 * d2.x, y: s2 * d2.y };
-  const angleDeg = angleBetweenDeg(u1, u2);
+  const minorAngleDeg = angleBetweenDeg(u1, u2);
   const ang1 = Math.atan2(u1.y, u1.x);
   const ang2 = Math.atan2(u2.y, u2.x);
-  let delta = ang2 - ang1;
-  while (delta > Math.PI) delta -= Math.PI * 2;
-  while (delta <= -Math.PI) delta += Math.PI * 2;
+  let minorDelta = ang2 - ang1;
+  while (minorDelta > Math.PI) minorDelta -= Math.PI * 2;
+  while (minorDelta <= -Math.PI) minorDelta += Math.PI * 2;
+
+  const isReflex = Boolean(reflex);
+  const angleDeg = isReflex ? 360 - minorAngleDeg : minorAngleDeg;
+  const delta = isReflex
+    ? minorDelta >= 0
+      ? minorDelta - Math.PI * 2
+      : minorDelta + Math.PI * 2
+    : minorDelta;
   const midAng = ang1 + delta / 2;
 
   return {
@@ -179,6 +192,7 @@ export function computeSegmentAngleGeometry(
     ang2,
     delta,
     midAng,
+    isReflex,
   };
 }
 

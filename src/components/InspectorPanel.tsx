@@ -9,12 +9,16 @@ import {
   Trash2,
   Upload,
   AlertTriangle,
+  ArrowLeftRight,
   CheckCircle2,
   CircleDot,
+  RotateCcw,
   X,
 } from 'lucide-react';
 import { DofDiagnosisReport } from '../cad/dofDiagnosis';
 import { dist } from '../cad/math';
+import { analyzeAngleConstraintVisual, AngleSwitchAction } from '../cad/operations';
+import { ANGLE_FLIP_SHORTCUT } from '../cad/shortcuts';
 import { PRESET_BLUEPRINTS, PresetBlueprint } from '../cad/importer';
 import {
   AutoConstrainOptions,
@@ -42,6 +46,7 @@ interface InspectorPanelProps {
   onDeleteConstraint: (id: ConstraintId) => void;
   onDeleteEntity: (id: EntityId) => void;
   onEditDimensionValue: (id: ConstraintId, newValue: number) => void;
+  onSwitchAngleMode: (id: ConstraintId, action: AngleSwitchAction) => void;
   autoOptions: AutoConstrainOptions;
   onChangeAutoOptions: (next: AutoConstrainOptions) => void;
   autoReport: AutoConstrainReport | null;
@@ -83,6 +88,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onDeleteConstraint,
   onDeleteEntity,
   onEditDimensionValue,
+  onSwitchAngleMode,
   autoOptions,
   onChangeAutoOptions,
   autoReport,
@@ -394,80 +400,162 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     const unit = c.type === 'ANGLE' ? '°' : 'mm';
                     const targetLabel =
                       c.entities.length > 0 ? c.entities.join('–') : c.points?.join('–') ?? '';
+                    const angleInfo =
+                      c.type === 'ANGLE' ? analyzeAngleConstraintVisual(doc, c.id) : null;
 
                     return (
                       <li
                         key={c.id}
                         onMouseEnter={() => onHoverConstraint(c.id)}
                         onMouseLeave={() => onHoverConstraint(null)}
-                        className={`py-2 flex items-center justify-between gap-2 text-xs transition-colors ${
+                        className={`py-2 flex flex-col gap-1.5 text-xs transition-colors ${
                           hoveredConstraintId === c.id ? 'bg-blue-50/60 -mx-2 px-2 rounded' : ''
                         }`}
                       >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="w-5 text-center font-mono font-semibold text-amber-700 shrink-0">
-                            {meta.symbol}
-                          </span>
-                          <div className="min-w-0">
-                            <div className="text-slate-800 font-medium truncate">
-                              {meta.label}{' '}
-                              <span className="font-mono text-slate-400 font-normal">
-                                {targetLabel}
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span
+                              className={`w-5 text-center font-mono font-semibold shrink-0 ${
+                                angleInfo?.visualMismatch
+                                  ? 'text-amber-600'
+                                  : angleInfo?.mode === 'REFLEX'
+                                    ? 'text-indigo-600'
+                                    : 'text-amber-700'
+                              }`}
+                            >
+                              {meta.symbol}
+                            </span>
+                            <div className="min-w-0 flex items-center gap-1.5 flex-wrap">
+                              <span className="text-slate-800 font-medium truncate">
+                                {meta.label}{' '}
+                                <span className="font-mono text-slate-400 font-normal">
+                                  {targetLabel}
+                                </span>
                               </span>
+                              {angleInfo && angleInfo.mode === 'SUPPLEMENTARY' && (
+                                <span className="px-1 py-0.5 text-[10px] font-medium bg-amber-100 text-amber-800 rounded">
+                                  补角
+                                </span>
+                              )}
+                              {angleInfo && angleInfo.mode === 'REFLEX' && (
+                                <span className="px-1 py-0.5 text-[10px] font-medium bg-indigo-100 text-indigo-800 rounded">
+                                  反向角
+                                </span>
+                              )}
                             </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {isEditing ? (
+                              <form
+                                onSubmit={(e) => {
+                                  e.preventDefault();
+                                  commitDimensionEdit(c);
+                                }}
+                                className="flex items-center gap-1"
+                              >
+                                <input
+                                  type="number"
+                                  step="0.5"
+                                  autoFocus
+                                  aria-label={`编辑尺寸 ${c.id}`}
+                                  value={editingValue}
+                                  onChange={(e) => setEditingValue(e.target.value)}
+                                  onBlur={() => commitDimensionEdit(c)}
+                                  className="w-16 px-1.5 py-0.5 text-xs font-mono tabular-nums border border-blue-500 rounded bg-white text-slate-900 focus:outline-none"
+                                />
+                                <button
+                                  type="submit"
+                                  aria-label="确认修改尺寸"
+                                  className="p-0.5 text-emerald-600 hover:text-emerald-700 cursor-pointer"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                </button>
+                              </form>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingDimId(c.id);
+                                  setEditingValue((c.value ?? 0).toFixed(1));
+                                }}
+                                aria-label={`修改 ${meta.label} ${targetLabel} 尺寸`}
+                                className="px-1.5 py-0.5 font-mono tabular-nums font-medium text-slate-900 hover:bg-amber-50 hover:text-amber-800 rounded transition-colors cursor-pointer"
+                              >
+                                {(c.value ?? 0).toFixed(1)} {unit}
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => onDeleteConstraint(c.id)}
+                              aria-label={`删除尺寸约束 ${c.id}`}
+                              className="p-1 text-slate-400 hover:text-red-600 transition-colors cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          {isEditing ? (
-                            <form
-                              onSubmit={(e) => {
-                                e.preventDefault();
-                                commitDimensionEdit(c);
-                              }}
-                              className="flex items-center gap-1"
-                            >
-                              <input
-                                type="number"
-                                step="0.5"
-                                autoFocus
-                                aria-label={`编辑尺寸 ${c.id}`}
-                                value={editingValue}
-                                onChange={(e) => setEditingValue(e.target.value)}
-                                onBlur={() => commitDimensionEdit(c)}
-                                className="w-16 px-1.5 py-0.5 text-xs font-mono tabular-nums border border-blue-500 rounded bg-white text-slate-900 focus:outline-none"
-                              />
-                              <button
-                                type="submit"
-                                aria-label="确认修改尺寸"
-                                className="p-0.5 text-emerald-600 hover:text-emerald-700 cursor-pointer"
+                        {angleInfo && (
+                          <div className="pl-7 flex flex-col gap-1.5">
+                            {angleInfo.visualMismatch && (
+                              <div
+                                data-testid={`inspector-angle-mismatch-${c.id}`}
+                                className="flex items-center justify-between gap-1.5 px-2 py-1 rounded bg-amber-50 border border-amber-200/90 text-[11px] text-amber-900"
                               >
-                                <Check className="w-3.5 h-3.5" />
-                              </button>
-                            </form>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setEditingDimId(c.id);
-                                setEditingValue((c.value ?? 0).toFixed(1));
-                              }}
-                              aria-label={`修改 ${meta.label} ${targetLabel} 尺寸`}
-                              className="px-1.5 py-0.5 font-mono tabular-nums font-medium text-slate-900 hover:bg-amber-50 hover:text-amber-800 rounded transition-colors cursor-pointer"
-                            >
-                              {(c.value ?? 0).toFixed(1)} {unit}
-                            </button>
-                          )}
+                                <span className="truncate">
+                                  实体夹角约 {angleInfo.naturalInteriorDeg.toFixed(1)}°
+                                </span>
+                                <button
+                                  type="button"
+                                  data-testid={`inspector-angle-fix-${c.id}`}
+                                  onClick={() => onSwitchAngleMode(c.id, 'INTERIOR')}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-600 hover:bg-amber-700 text-white font-semibold shrink-0 transition-colors cursor-pointer"
+                                >
+                                  <ArrowLeftRight className="w-3 h-3" />
+                                  一键反转 ({ANGLE_FLIP_SHORTCUT})
+                                </button>
+                              </div>
+                            )}
 
-                          <button
-                            type="button"
-                            onClick={() => onDeleteConstraint(c.id)}
-                            aria-label={`删除尺寸约束 ${c.id}`}
-                            className="p-1 text-slate-400 hover:text-red-600 transition-colors cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                data-testid={`inspector-angle-supp-${c.id}`}
+                                onClick={() => onSwitchAngleMode(c.id, 'SUPPLEMENTARY')}
+                                title={`切换补角/内角（快捷键 ${ANGLE_FLIP_SHORTCUT}）`}
+                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] rounded border transition-colors cursor-pointer ${
+                                  angleInfo.mode === 'SUPPLEMENTARY'
+                                    ? 'bg-amber-50 border-amber-300 text-amber-800 font-medium'
+                                    : 'bg-white border-slate-200 text-slate-600 hover:border-blue-300 hover:text-blue-700'
+                                }`}
+                              >
+                                <ArrowLeftRight className="w-3 h-3" />
+                                {angleInfo.mode === 'SUPPLEMENTARY'
+                                  ? `切回内角 ${angleInfo.naturalInteriorDeg.toFixed(1)}°`
+                                  : `补角 ${angleInfo.supplementaryDeg.toFixed(1)}°`}
+                              </button>
+
+                              <button
+                                type="button"
+                                data-testid={`inspector-angle-reflex-${c.id}`}
+                                onClick={() => onSwitchAngleMode(c.id, 'REFLEX')}
+                                title={`切换反向角/外优角（快捷键 Shift+${ANGLE_FLIP_SHORTCUT}）`}
+                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] rounded border transition-colors cursor-pointer ${
+                                  angleInfo.mode === 'REFLEX'
+                                    ? 'bg-indigo-50 border-indigo-300 text-indigo-800 font-medium'
+                                    : 'bg-white border-slate-200 text-slate-600 hover:border-indigo-300 hover:text-indigo-700'
+                                }`}
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                {angleInfo.mode === 'REFLEX'
+                                  ? `切回内角 ${angleInfo.naturalInteriorDeg.toFixed(1)}°`
+                                  : `反向角 ${angleInfo.reflexDeg.toFixed(1)}°`}
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </li>
                     );
                   })}

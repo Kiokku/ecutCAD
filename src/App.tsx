@@ -30,12 +30,16 @@ import {
 import { computeSegmentAngleGeometry, dist, pointToLineSignedDist, Vec2 } from './cad/math';
 import {
   addParametricRectangle,
+  analyzeAngleConstraintVisual,
+  AngleSwitchAction,
   applyChamfer,
   applyFillet,
+  findVisualMismatchAngleConstraints,
   rotateSketchEntities,
+  switchAngleConstraintMode,
   tryAddConstraint,
 } from './cad/operations';
-import { resolveKeyboardShortcut } from './cad/shortcuts';
+import { ANGLE_FLIP_SHORTCUT, resolveKeyboardShortcut } from './cad/shortcuts';
 import { solveDocument, validateDimensionValueChange } from './cad/solver';
 import {
   buildProjectFilename,
@@ -78,6 +82,8 @@ interface BannerMessage {
   title: string;
   detail: string;
   conflictEntities?: EntityId[];
+  /** Optional quick angle-mode action links right inside the banner */
+  angleConstraintId?: ConstraintId;
 }
 
 export default function App() {
@@ -100,6 +106,7 @@ export default function App() {
   const [selectedEntities, setSelectedEntities] = useState<EntityId[]>([]);
   const [selectedPoints, setSelectedPoints] = useState<PointId[]>([]);
   const [hoveredConstraintId, setHoveredConstraintId] = useState<ConstraintId | null>(null);
+  const [activeAngleConstraintId, setActiveAngleConstraintId] = useState<ConstraintId | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('constraints');
 
   const [chamferSize, setChamferSize] = useState<number>(10);
@@ -746,14 +753,81 @@ export default function App() {
       }
 
       commitDoc(res.doc);
-      setBanner({
-        kind: 'success',
-        title: `已添加约束：${CONSTRAINT_META[type].label}`,
-        detail: `求解器已收敛，当前剩余自由度 DOF = ${solveDocument(res.doc).dof}。`,
-      });
+      if (type === 'ANGLE' && res.addedConstraint) {
+        setActiveAngleConstraintId(res.addedConstraint.id);
+        const analysis = analyzeAngleConstraintVisual(res.doc, res.addedConstraint.id);
+        setBanner({
+          kind: 'success',
+          title: `已添加角度约束：${(res.addedConstraint.value ?? 0).toFixed(1)}°`,
+          detail: analysis
+            ? `已按实体线段夹角标注（补角 ${analysis.supplementaryDeg.toFixed(1)}° / 反向角 ${analysis.reflexDeg.toFixed(1)}°）。按 ${ANGLE_FLIP_SHORTCUT} 反转补角，Shift+${ANGLE_FLIP_SHORTCUT} 切换反向角。`
+            : `求解器已收敛，当前剩余自由度 DOF = ${solveDocument(res.doc).dof}。`,
+          angleConstraintId: res.addedConstraint.id,
+        });
+      } else {
+        setBanner({
+          kind: 'success',
+          title: `已添加约束：${CONSTRAINT_META[type].label}`,
+          detail: `求解器已收敛，当前剩余自由度 DOF = ${solveDocument(res.doc).dof}。`,
+        });
+      }
     },
     [commitDoc, doc, selectedEntities, selectedPoints]
   );
+
+  const handleSwitchAngleMode = useCallback(
+    (constraintId: ConstraintId, action: AngleSwitchAction) => {
+      const res = switchAngleConstraintMode(doc, constraintId, action);
+      if (!res.ok) {
+        setBanner({
+          kind: 'conflict',
+          title: '无法切换角度方向',
+          detail: res.error ?? '请确认目标角度标注仍然存在。',
+        });
+        return;
+      }
+      commitDoc(res.doc);
+      setActiveAngleConstraintId(constraintId);
+      const modeName =
+        res.nextMode === 'SUPPLEMENTARY'
+          ? '补角 (180°-θ)'
+          : res.nextMode === 'REFLEX'
+            ? '反向角 (360°-θ)'
+            : '实体内角';
+      setBanner({
+        kind: 'success',
+        title: `已切换角度标注为${modeName}：${res.previousValue?.toFixed(1)}° → ${res.nextValue?.toFixed(1)}°`,
+        detail: `图元几何位置保持不变。按 ${ANGLE_FLIP_SHORTCUT} 可反转补角，Shift+${ANGLE_FLIP_SHORTCUT} 可切换反向角。`,
+        angleConstraintId: constraintId,
+      });
+    },
+    [commitDoc, doc]
+  );
+
+  const resolveTargetAngleConstraintId = useCallback((): ConstraintId | null => {
+    if (hoveredConstraintId && doc.constraints[hoveredConstraintId]?.type === 'ANGLE') {
+      return hoveredConstraintId;
+    }
+    if (selectedEntities.length === 2) {
+      const selSet = new Set(selectedEntities);
+      const matched = Object.values(doc.constraints).find(
+        (c) => c.type === 'ANGLE' && c.entities.length === 2 && c.entities.every((e) => selSet.has(e))
+      );
+      if (matched) return matched.id;
+    }
+    if (activeAngleConstraintId && doc.constraints[activeAngleConstraintId]?.type === 'ANGLE') {
+      return activeAngleConstraintId;
+    }
+    const mismatched = findVisualMismatchAngleConstraints(doc);
+    if (mismatched.length > 0) {
+      return mismatched[0].constraintId;
+    }
+    const angleList = Object.values(doc.constraints).filter((c) => c.type === 'ANGLE');
+    if (angleList.length > 0) {
+      return angleList[angleList.length - 1].id;
+    }
+    return null;
+  }, [activeAngleConstraintId, doc, hoveredConstraintId, selectedEntities]);
 
   // Global keyboard shortcuts (editing, saving, drafting tools, and context-sensitive geometric constraints)
   useEffect(() => {
@@ -794,6 +868,22 @@ export default function App() {
         return;
       }
 
+      // Dedicated conflict-free angle direction flip shortcut: I (supplementary) / Shift+I (reflex)
+      if (e.key.toLowerCase() === ANGLE_FLIP_SHORTCUT.toLowerCase()) {
+        e.preventDefault();
+        const targetId = resolveTargetAngleConstraintId();
+        if (targetId) {
+          handleSwitchAngleMode(targetId, e.shiftKey ? 'REFLEX' : 'SUPPLEMENTARY');
+        } else {
+          setBanner({
+            kind: 'info',
+            title: `快捷键 ${ANGLE_FLIP_SHORTCUT}：反转角度标注方向`,
+            detail: `当前草图尚无角度标注。请先添加角度标注，再按 ${ANGLE_FLIP_SHORTCUT} 切换补角 (180°-θ)，或按 Shift+${ANGLE_FLIP_SHORTCUT} 切换反向角 (360°-θ)。`,
+          });
+        }
+        return;
+      }
+
       const action = resolveKeyboardShortcut(
         e.key,
         doc,
@@ -824,7 +914,9 @@ export default function App() {
     handleRedo,
     handleSaveSketch,
     handleSelectTool,
+    handleSwitchAngleMode,
     handleUndo,
+    resolveTargetAngleConstraintId,
     selectedEntities,
     selectedPoints,
     tool,
@@ -992,11 +1084,24 @@ export default function App() {
       }
       commitDoc(res.doc);
       setFocusedDiagnosisIssueId(null);
-      setBanner({
-        kind: 'success',
-        title: `已补充约束：${CONSTRAINT_META[candidate.type].label}`,
-        detail: `求解器已更新，当前剩余自由度 DOF = ${solveDocument(res.doc).dof}。`,
-      });
+      if (candidate.type === 'ANGLE' && res.addedConstraint) {
+        setActiveAngleConstraintId(res.addedConstraint.id);
+        const analysis = analyzeAngleConstraintVisual(res.doc, res.addedConstraint.id);
+        setBanner({
+          kind: 'success',
+          title: `已补充角度约束：${(res.addedConstraint.value ?? 0).toFixed(1)}°`,
+          detail: analysis
+            ? `补角 ${analysis.supplementaryDeg.toFixed(1)}° / 反向角 ${analysis.reflexDeg.toFixed(1)}°。按 ${ANGLE_FLIP_SHORTCUT} 可反转补角，Shift+${ANGLE_FLIP_SHORTCUT} 切换反向角。`
+            : `求解器已更新，当前剩余自由度 DOF = ${solveDocument(res.doc).dof}。`,
+          angleConstraintId: res.addedConstraint.id,
+        });
+      } else {
+        setBanner({
+          kind: 'success',
+          title: `已补充约束：${CONSTRAINT_META[candidate.type].label}`,
+          detail: `求解器已更新，当前剩余自由度 DOF = ${solveDocument(res.doc).dof}。`,
+        });
+      }
     },
     [commitDoc, doc]
   );
@@ -1152,6 +1257,38 @@ export default function App() {
               <div className="flex-1 min-w-0">
                 <div className="font-semibold">{banner.title}</div>
                 <p className="mt-0.5 text-[11px] leading-relaxed opacity-90">{banner.detail}</p>
+                {banner.angleConstraintId && doc.constraints[banner.angleConstraintId]?.type === 'ANGLE' && (() => {
+                  const info = analyzeAngleConstraintVisual(doc, banner.angleConstraintId);
+                  if (!info) return null;
+                  return (
+                    <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
+                      <button
+                        type="button"
+                        data-testid="banner-angle-supplementary"
+                        onClick={() => handleSwitchAngleMode(banner.angleConstraintId!, 'SUPPLEMENTARY')}
+                        className={`px-2 py-0.5 text-[11px] font-medium rounded border transition-colors cursor-pointer ${
+                          info.visualMismatch
+                            ? 'bg-amber-600 text-white border-amber-600 hover:bg-amber-700'
+                            : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-blue-400 hover:text-blue-700'
+                        }`}
+                      >
+                        {info.mode === 'SUPPLEMENTARY'
+                          ? `反转回实体夹角 ${info.naturalInteriorDeg.toFixed(1)}° (${ANGLE_FLIP_SHORTCUT})`
+                          : `切换补角 ${info.supplementaryDeg.toFixed(1)}° (${ANGLE_FLIP_SHORTCUT})`}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="banner-angle-reflex"
+                        onClick={() => handleSwitchAngleMode(banner.angleConstraintId!, 'REFLEX')}
+                        className="px-2 py-0.5 text-[11px] font-medium rounded border bg-slate-50 text-slate-700 border-slate-200 hover:border-indigo-400 hover:text-indigo-700 transition-colors cursor-pointer"
+                      >
+                        {info.mode === 'REFLEX'
+                          ? `恢复内角 ${(360 - info.currentDeg).toFixed(1)}° (Shift+${ANGLE_FLIP_SHORTCUT})`
+                          : `切换反向角 ${info.reflexDeg.toFixed(1)}° (Shift+${ANGLE_FLIP_SHORTCUT})`}
+                      </button>
+                    </div>
+                  );
+                })()}
               </div>
               <button
                 type="button"
@@ -1194,6 +1331,7 @@ export default function App() {
             onDimensionToolPick={handleDimensionToolPick}
             onDragPoints={handleDragPoints}
             onEditDimensionValue={handleEditDimensionValue}
+            onSwitchAngleMode={handleSwitchAngleMode}
             onApplySmartConstraint={handleQuickApplyConstraint}
             booleanOp={booleanOp}
             onChangeBooleanOp={setBooleanOp}
@@ -1217,6 +1355,7 @@ export default function App() {
           onDeleteConstraint={handleDeleteConstraint}
           onDeleteEntity={handleDeleteEntity}
           onEditDimensionValue={handleEditDimensionValue}
+          onSwitchAngleMode={handleSwitchAngleMode}
           autoOptions={autoOptions}
           onChangeAutoOptions={setAutoOptions}
           autoReport={autoReport}

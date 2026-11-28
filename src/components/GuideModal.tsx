@@ -1,6 +1,6 @@
 import React, { useEffect } from 'react';
 import { BookOpen, Keyboard, MousePointerClick, Sparkles, X } from 'lucide-react';
-import { CONSTRAINT_SHORTCUTS, TOOL_SHORTCUTS } from '../cad/shortcuts';
+import { ANGLE_FLIP_SHORTCUT, CONSTRAINT_SHORTCUTS, TOOL_SHORTCUTS } from '../cad/shortcuts';
 
 interface GuideModalProps {
   onClose: () => void;
@@ -124,7 +124,7 @@ export const GuideModal: React.FC<GuideModalProps> = ({ onClose }) => {
                   3. 尺寸驱动修改与实时拖拽
                 </div>
                 <p className="leading-relaxed text-slate-600">
-                  直接点击画布上的尺寸框（或右侧「约束与尺寸」中的蓝色数值）即可输入新尺寸，关联图元按几何约束自动联动更新。蓝色欠约束图元可直接拖拽测试自由度。
+                  直接点击画布上的尺寸框（或右侧「约束与尺寸」中的蓝色数值）即可输入新尺寸，关联图元按几何约束自动联动更新。角度标注支持按 <Kbd>{ANGLE_FLIP_SHORTCUT}</Kbd> 反转方向切换补角（180°-θ）、按 <Kbd>Shift</Kbd>+<Kbd>{ANGLE_FLIP_SHORTCUT}</Kbd> 切换反向角（360°-θ）。
                 </p>
               </div>
 
