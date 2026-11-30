@@ -48,10 +48,16 @@ import {
 import {
   computeConstraintFilterState,
   ConstraintFilterValue,
+  describeConstraintFilter,
   DIMENSIONAL_FILTER_TYPES,
   formatConstraintFilterOptionLabel,
   GEOMETRIC_FILTER_TYPES,
+  isConstraintTypeVisibleUnderFilter,
   isConstraintVisibleUnderFilter,
+  isDimensionalConstraintFilter,
+  isGeometricConstraintFilter,
+  parseConstraintFilterSelectValue,
+  serializeConstraintFilterValue,
 } from '../cad/constraintFilter';
 import { computeConstraintMarkers, MarkerCategory } from '../cad/constraintMarkers';
 import { computeDocumentBounds } from '../cad/document';
@@ -1624,15 +1630,13 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
 
     // 4. Draw Lightweight Vector Geometric Constraint Micro-Icons on Canvas
     const nextConstraintBoxes: ConstraintHitBox[] = [];
-    const filterIsGeometric =
-      constraintFilter !== 'ALL' && !CONSTRAINT_META[constraintFilter].isDimensional;
-    const filterIsDimensional =
-      constraintFilter !== 'ALL' && CONSTRAINT_META[constraintFilter].isDimensional;
+    const filterIsGeometric = isGeometricConstraintFilter(constraintFilter);
+    const filterIsDimensional = isDimensionalConstraintFilter(constraintFilter);
 
     if ((showConstraints && !filterIsDimensional) || filterIsGeometric) {
       const allMarkers = computeConstraintMarkers(doc);
       const markers = filterIsGeometric
-        ? allMarkers.filter((m) => m.type === constraintFilter)
+        ? allMarkers.filter((m) => isConstraintTypeVisibleUnderFilter(m.type, constraintFilter))
         : allMarkers;
       const glyphPlacedCount: Record<string, number> = {};
 
@@ -4088,7 +4092,7 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       data-marquee-mode={marqueePreview?.mode ?? 'none'}
       data-marquee-count={marqueePreview?.entityIds.length ?? 0}
       data-grid-visible={showGrid ? 'on' : 'off'}
-      data-constraint-filter={constraintFilter}
+      data-constraint-filter={serializeConstraintFilterValue(constraintFilter)}
       data-filtered-constraint-count={filterState.matchCount}
       data-filtered-entity-count={filterState.matchingEntityIds.size}
       data-diagnostic-entity-count={diagnosticEntityIds.length}
@@ -4175,34 +4179,61 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
           >
             约束过滤
           </label>
-          <select
-            id="constraint-filter-select"
-            aria-label="约束过滤"
-            data-testid="constraint-filter-select"
-            value={constraintFilter}
-            onChange={(e) => onChangeConstraintFilter(e.target.value as ConstraintFilterValue)}
-            className={`text-xs font-medium rounded border px-2 py-0.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-600 ${
-              filterState.isActive
-                ? 'bg-violet-50 border-violet-300 text-violet-900'
-                : 'bg-slate-50 border-slate-200 text-slate-800 hover:border-slate-300'
-            }`}
-          >
-            <option value="ALL">全部约束 ({filterState.totalConstraints})</option>
-            <optgroup label="几何关系约束">
-              {GEOMETRIC_FILTER_TYPES.map((t) => (
-                <option key={t} value={t}>
-                  {formatConstraintFilterOptionLabel(t, filterState.countsByType[t] ?? 0)}
-                </option>
-              ))}
-            </optgroup>
-            <optgroup label="尺寸驱动约束">
-              {DIMENSIONAL_FILTER_TYPES.map((t) => (
-                <option key={t} value={t}>
-                  {formatConstraintFilterOptionLabel(t, filterState.countsByType[t] ?? 0)}
-                </option>
-              ))}
-            </optgroup>
-          </select>
+          {(() => {
+            const serializedFilter = serializeConstraintFilterValue(constraintFilter);
+            const hvCount =
+              (filterState.countsByType.HORIZONTAL ?? 0) +
+              (filterState.countsByType.VERTICAL ?? 0);
+            const ppCount =
+              (filterState.countsByType.PARALLEL ?? 0) +
+              (filterState.countsByType.PERPENDICULAR ?? 0);
+            const isKnownOption =
+              serializedFilter === 'ALL' ||
+              serializedFilter === 'GEO:HORIZONTAL,VERTICAL' ||
+              serializedFilter === 'GEO:PARALLEL,PERPENDICULAR' ||
+              !serializedFilter.startsWith('GEO:');
+            return (
+              <select
+                id="constraint-filter-select"
+                aria-label="约束过滤"
+                data-testid="constraint-filter-select"
+                value={serializedFilter}
+                onChange={(e) =>
+                  onChangeConstraintFilter(parseConstraintFilterSelectValue(e.target.value))
+                }
+                className={`text-xs font-medium rounded border px-2 py-0.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-600 ${
+                  filterState.isActive
+                    ? 'bg-violet-50 border-violet-300 text-violet-900'
+                    : 'bg-slate-50 border-slate-200 text-slate-800 hover:border-slate-300'
+                }`}
+              >
+                <option value="ALL">全部约束 ({filterState.totalConstraints})</option>
+                {!isKnownOption && (
+                  <option value={serializedFilter}>
+                    组合：{describeConstraintFilter(constraintFilter)} ({filterState.matchCount})
+                  </option>
+                )}
+                <optgroup label="常用几何组合">
+                  <option value="GEO:HORIZONTAL,VERTICAL">H/V 水平/竖直 ({hvCount})</option>
+                  <option value="GEO:PARALLEL,PERPENDICULAR">//⊥ 平行/垂直 ({ppCount})</option>
+                </optgroup>
+                <optgroup label="几何关系约束">
+                  {GEOMETRIC_FILTER_TYPES.map((t) => (
+                    <option key={t} value={t}>
+                      {formatConstraintFilterOptionLabel(t, filterState.countsByType[t] ?? 0)}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="尺寸驱动约束">
+                  {DIMENSIONAL_FILTER_TYPES.map((t) => (
+                    <option key={t} value={t}>
+                      {formatConstraintFilterOptionLabel(t, filterState.countsByType[t] ?? 0)}
+                    </option>
+                  ))}
+                </optgroup>
+              </select>
+            );
+          })()}
 
           {filterState.isActive && (
             <>

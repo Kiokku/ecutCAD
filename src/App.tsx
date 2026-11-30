@@ -25,7 +25,7 @@ import {
   deleteEntitiesFromDoc,
   scaleDocument,
 } from './cad/document';
-import { applyDragToDocument, DragActionKind } from './cad/dragMode';
+import { applyDragWithFeedback, DragActionKind } from './cad/dragMode';
 import {
   createEntityGroup,
   renameEntityGroup,
@@ -181,6 +181,8 @@ export default function App() {
 
   // Snapshot before drag so Undo reverts whole drag cleanly
   const dragOriginDocRef = useRef<CadDocument | null>(null);
+  // Deduplicate fixed-constraint block toast so it fires at most once per drag gesture
+  const fixedDragNotifiedRef = useRef<boolean>(false);
 
   // Refs for periodic & lifecycle-safe localStorage autosave
   const latestDocRef = useRef<{
@@ -1351,6 +1353,7 @@ export default function App() {
       mode: DragActionKind = 'VERTEX_RESIZE'
     ) => {
       if (isEnd) {
+        fixedDragNotifiedRef.current = false;
         if (dragOriginDocRef.current) {
           const origin = dragOriginDocRef.current;
           dragOriginDocRef.current = null;
@@ -1360,14 +1363,37 @@ export default function App() {
         }
         return;
       }
-      const unlockedTargets = targets.filter((t) => !isPointLocked(doc, t.pointId));
+      const currentDoc = latestDocRef.current.doc;
+      const unlockedTargets = targets.filter((t) => !isPointLocked(currentDoc, t.pointId));
       if (unlockedTargets.length === 0) return;
-      if (!dragOriginDocRef.current) {
-        dragOriginDocRef.current = doc;
+
+      const result = applyDragWithFeedback(currentDoc, unlockedTargets, mode);
+      if (result.blockedByFixed) {
+        if (!fixedDragNotifiedRef.current) {
+          fixedDragNotifiedRef.current = true;
+          const fixedLabel = result.blockedByFixed.fixedPointIds.slice(0, 3).join('、');
+          const title = fixedLabel
+            ? `无法移动：存在固定约束（${fixedLabel}）`
+            : '无法移动：所选图元受固定约束锁定';
+          setBanner({
+            kind: 'info',
+            title,
+            detail:
+              '所选图元关联了固定约束（⚓），位置已锁定；如需移动，请先在右侧「约束」面板删除该约束。',
+          });
+        }
+        return;
       }
-      setDoc((prev) => applyDragToDocument(prev, unlockedTargets, mode));
+
+      if (!result.moved) return;
+
+      if (!dragOriginDocRef.current) {
+        dragOriginDocRef.current = currentDoc;
+      }
+      latestDocRef.current = { ...latestDocRef.current, doc: result.doc };
+      setDoc(result.doc);
     },
-    [doc]
+    []
   );
 
   // Dimension value edit handler
@@ -2071,6 +2097,8 @@ export default function App() {
           onChangeTab={setInspectorTab}
           selectedEntities={selectedEntities}
           editingGroupId={editingGroupId}
+          constraintFilter={constraintFilter}
+          onChangeConstraintFilter={setConstraintFilter}
           hoveredConstraintId={hoveredConstraintId}
           onHoverConstraint={setHoveredConstraintId}
           onSelectEntity={handleSelectEntityFromTree}

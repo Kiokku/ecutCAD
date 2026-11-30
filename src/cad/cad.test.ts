@@ -9,6 +9,7 @@ import {
 } from './toastPolicy';
 import {
   applyDragToDocument,
+  applyDragWithFeedback,
   computeDragTargets,
   findConnectedContourEntityIds,
   getConnectedEdgeNormalAxis,
@@ -664,7 +665,17 @@ test('Engineering archive report generates entity dimension variable table and p
 
 import {
   computeConstraintFilterState,
+  describeConstraintFilter,
+  getActiveGeometricFilterTypes,
+  getDefaultGeometricFilterTypesForDoc,
   isConstraintVisibleUnderFilter,
+  isDimensionalConstraintFilter,
+  isGeometricConstraintFilter,
+  matchesGeometricFilterPreset,
+  normalizeGeometricFilterTypes,
+  parseConstraintFilterSelectValue,
+  serializeConstraintFilterValue,
+  toggleGeometricFilterType,
 } from './constraintFilter';
 
 test('Constraint filter isolates specific constraint types (TANGENT, HORIZONTAL, FIXED) and resolves owning entities', () => {
@@ -2612,14 +2623,168 @@ test('Drag mode cleanly separates rigid rectangle move (zero size change) from s
   assert.equal(isPointInsideSelectedClosedPolygon(rectDoc, entityIds, { x: 150, y: 30 }), false);
 });
 
+test('Dragging an element blocked by a FIXED constraint reports structured fixed-block feedback without false positives', () => {
+  const { doc: rectDoc, entityIds } = addParametricRectangle(
+    createEmptyDocument('fixed-feedback'),
+    0,
+    0,
+    100,
+    60
+  );
+  const [lBottom, lRight] = entityIds;
+  const bottomLine = rectDoc.entities[lBottom];
+  assert.equal(bottomLine.type, 'LINE');
+  const pBL = bottomLine.p1;
+  const fixedConstraint = addConstraintRecord(rectDoc, 'FIXED', [], { points: [pBL] });
 
+  // 1. RIGID_MOVE on whole rectangle containing FIXED(pBL) -> blocked & reports pBL + constraint ID
+  const allPids = collectDragPointIdsForEntities(rectDoc, entityIds);
+  const origAll: Record<string, { x: number; y: number }> = {};
+  for (const pid of allPids) {
+    origAll[pid] = { x: rectDoc.points[pid].x, y: rectDoc.points[pid].y };
+  }
+  const rigidRes = applyDragWithFeedback(
+    rectDoc,
+    computeDragTargets(allPids, origAll, 25, 15, 'RIGID_MOVE', null),
+    'RIGID_MOVE'
+  );
+  assert.equal(rigidRes.moved, false);
+  assert.ok(rigidRes.blockedByFixed);
+  assert.equal(rigidRes.blockedByFixed.reason, 'RIGID_MOVE_ANCHORED');
+  assert.ok(rigidRes.blockedByFixed.fixedPointIds.includes(pBL));
+  assert.ok(rigidRes.blockedByFixed.fixedConstraintIds.includes(fixedConstraint.id));
 
+  // 2. Micro-jitter (< 1.5mm) stays blocked (moved=false) without prematurely spamming toast
+  const jitterRes = applyDragWithFeedback(
+    rectDoc,
+    computeDragTargets(allPids, origAll, 0.5, 0.3, 'RIGID_MOVE', null),
+    'RIGID_MOVE'
+  );
+  assert.equal(jitterRes.moved, false);
+  assert.equal(jitterRes.blockedByFixed, null);
 
+  // 3. VERTEX_RESIZE on fixed vertex pBL -> blocked & reports VERTEX_FIXED
+  const vertexRes = applyDragWithFeedback(
+    rectDoc,
+    [{ pointId: pBL, x: 20, y: 20 }],
+    'VERTEX_RESIZE'
+  );
+  assert.equal(vertexRes.moved, false);
+  assert.equal(vertexRes.blockedByFixed?.reason, 'VERTEX_FIXED');
+  assert.deepEqual(vertexRes.blockedByFixed?.fixedPointIds, [pBL]);
 
+  // 4. EDGE_NORMAL_RESIZE on bottom edge anchored by pBL -> blocked & reports EDGE_FIXED
+  const bottomPids = collectDragPointIdsForEntities(rectDoc, [lBottom]);
+  const origBottom: Record<string, { x: number; y: number }> = {};
+  for (const pid of bottomPids) {
+    origBottom[pid] = { x: rectDoc.points[pid].x, y: rectDoc.points[pid].y };
+  }
+  const anchoredEdgeRes = applyDragWithFeedback(
+    rectDoc,
+    computeDragTargets(bottomPids, origBottom, 0, -20, 'EDGE_NORMAL_RESIZE', {
+      nx: 0,
+      ny: 1,
+      orientation: 'HORIZONTAL',
+    }),
+    'EDGE_NORMAL_RESIZE'
+  );
+  assert.equal(anchoredEdgeRes.moved, false);
+  assert.equal(anchoredEdgeRes.blockedByFixed?.reason, 'EDGE_FIXED');
+  assert.ok(anchoredEdgeRes.blockedByFixed?.fixedPointIds.includes(pBL));
 
+  // 5. EDGE_NORMAL_RESIZE on opposite free right edge (lRight) -> succeeds with ZERO false positive!
+  const rightPids = collectDragPointIdsForEntities(rectDoc, [lRight]);
+  const origRight: Record<string, { x: number; y: number }> = {};
+  for (const pid of rightPids) {
+    origRight[pid] = { x: rectDoc.points[pid].x, y: rectDoc.points[pid].y };
+  }
+  const freeEdgeRes = applyDragWithFeedback(
+    rectDoc,
+    computeDragTargets(rightPids, origRight, 25, 0, 'EDGE_NORMAL_RESIZE', {
+      nx: 1,
+      ny: 0,
+      orientation: 'VERTICAL',
+    }),
+    'EDGE_NORMAL_RESIZE'
+  );
+  assert.equal(freeEdgeRes.moved, true);
+  assert.equal(freeEdgeRes.blockedByFixed, null);
 
+  // 6. Fully constrained L-bracket: dragging circle C1 (indirectly locked to FIXED P1) reports P1!
+  const bracket = buildParametricBracket();
+  const c1 = bracket.entities['C1'];
+  assert.equal(c1?.type, 'CIRCLE');
+  const c1Center = bracket.points[c1.center];
+  const bracketDragRes = applyDragWithFeedback(
+    bracket,
+    [{ pointId: c1.center, x: c1Center.x + 30, y: c1Center.y + 20 }],
+    'RIGID_MOVE'
+  );
+  assert.equal(bracketDragRes.moved, false);
+  assert.ok(bracketDragRes.blockedByFixed);
+  assert.ok(bracketDragRes.blockedByFixed.fixedPointIds.includes('P1'));
+});
 
+test('Geometric constraint filter switch supports multi-type H/V presets, single-type tangent isolation, toggling, and round-trip serialization', () => {
+  const bracket = buildParametricBracket();
 
+  // 1. Horizontal + Vertical multi-type filter isolates all 6 H/V constraints and excludes FIXED + dimensional constraints
+  const hvFilter = normalizeGeometricFilterTypes(['HORIZONTAL', 'VERTICAL']);
+  assert.equal(isGeometricConstraintFilter(hvFilter), true);
+  assert.equal(isDimensionalConstraintFilter(hvFilter), false);
+  assert.equal(matchesGeometricFilterPreset(hvFilter, 'HORIZONTAL_VERTICAL'), true);
+  assert.equal(matchesGeometricFilterPreset(hvFilter, 'TANGENT'), false);
+  assert.equal(describeConstraintFilter(hvFilter), '水平/竖直');
 
+  const hvState = computeConstraintFilterState(bracket, hvFilter);
+  assert.equal(hvState.isActive, true);
+  assert.equal(hvState.matchCount, 6); // 3 HORIZONTAL + 3 VERTICAL
+  assert.equal(hvState.matchingEntityIds.has('L1'), true);
+  assert.equal(hvState.matchingEntityIds.has('L2'), true);
+  assert.equal(hvState.matchingEntityIds.has('L3'), true);
+  assert.equal(hvState.matchingEntityIds.has('L4'), true);
+  assert.equal(hvState.matchingEntityIds.has('L5'), true);
+  assert.equal(hvState.matchingEntityIds.has('L7'), true);
+  assert.equal(hvState.matchingEntityIds.has('L6'), false); // chamfer diagonal
+  assert.equal(hvState.matchingEntityIds.has('C1'), false);
+  assert.equal(hvState.matchingEntityIds.has('C2'), false);
 
+  for (const c of Object.values(bracket.constraints)) {
+    const expected = c.type === 'HORIZONTAL' || c.type === 'VERTICAL';
+    assert.equal(isConstraintVisibleUnderFilter(c, hvFilter), expected);
+  }
 
+  // 2. Single-type canonicalization (TANGENT) + toggle behavior
+  const tanFilter = normalizeGeometricFilterTypes(['TANGENT']);
+  assert.equal(tanFilter, 'TANGENT');
+  assert.equal(matchesGeometricFilterPreset(tanFilter, 'TANGENT'), true);
+
+  // Toggling HORIZONTAL onto TANGENT produces a 2-type set; removing both returns 'ALL'
+  const tanPlusH = toggleGeometricFilterType(tanFilter, 'HORIZONTAL');
+  assert.deepEqual(getActiveGeometricFilterTypes(tanPlusH), ['TANGENT', 'HORIZONTAL']);
+  const onlyH = toggleGeometricFilterType(tanPlusH, 'TANGENT');
+  assert.equal(onlyH, 'HORIZONTAL');
+  const cleared = toggleGeometricFilterType(onlyH, 'HORIZONTAL');
+  assert.equal(cleared, 'ALL');
+
+  // 3. Serialization & select-value parsing round-trip
+  const serializedHv = serializeConstraintFilterValue(hvFilter);
+  assert.equal(serializedHv, 'GEO:HORIZONTAL,VERTICAL');
+  assert.deepEqual(parseConstraintFilterSelectValue(serializedHv), hvFilter);
+  assert.equal(parseConstraintFilterSelectValue('TANGENT'), 'TANGENT');
+  assert.equal(parseConstraintFilterSelectValue('ALL'), 'ALL');
+
+  // 4. Smart default selection for the switch
+  assert.deepEqual(getDefaultGeometricFilterTypesForDoc(bracket), ['HORIZONTAL', 'VERTICAL']);
+
+  // Sketch with only TANGENT constraints defaults switch ON to ['TANGENT']
+  const tanOnlyDoc = createEmptyDocument('tan-only');
+  const { doc: rectDoc, entityIds } = addParametricRectangle(tanOnlyDoc, 0, 0, 80, 60);
+  const fillet = applyFillet(rectDoc, entityIds[0], entityIds[1], 10);
+  assert.equal(fillet.ok, true);
+  // Remove H/V constraints so only TANGENT remains
+  for (const c of Object.values(fillet.doc.constraints)) {
+    if (c.type !== 'TANGENT') delete fillet.doc.constraints[c.id];
+  }
+  assert.deepEqual(getDefaultGeometricFilterTypesForDoc(fillet.doc), ['TANGENT']);
+});

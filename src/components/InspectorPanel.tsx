@@ -16,6 +16,7 @@ import {
   CircleDot,
   Eye,
   EyeOff,
+  Filter,
   FolderOpen,
   Group,
   Layers,
@@ -28,6 +29,20 @@ import {
   Unlock,
   X,
 } from 'lucide-react';
+import {
+  computeConstraintFilterState,
+  ConstraintFilterValue,
+  describeConstraintFilter,
+  GEOMETRIC_FILTER_PRESETS,
+  GEOMETRIC_FILTER_TYPES,
+  getActiveGeometricFilterTypes,
+  getDefaultGeometricFilterTypesForDoc,
+  isConstraintVisibleUnderFilter,
+  isGeometricConstraintFilter,
+  matchesGeometricFilterPreset,
+  normalizeGeometricFilterTypes,
+  toggleGeometricFilterType,
+} from '../cad/constraintFilter';
 import { DofDiagnosisReport } from '../cad/dofDiagnosis';
 import {
   canCreateGroupFromSelection,
@@ -56,6 +71,7 @@ import {
   CadLayer,
   CONSTRAINT_META,
   ConstraintId,
+  ConstraintType,
   EntityId,
   GroupId,
   LayerId,
@@ -72,6 +88,8 @@ interface InspectorPanelProps {
   onChangeTab: (tab: InspectorTab) => void;
   selectedEntities: EntityId[];
   editingGroupId: GroupId | null;
+  constraintFilter: ConstraintFilterValue;
+  onChangeConstraintFilter: (next: ConstraintFilterValue) => void;
   hoveredConstraintId: ConstraintId | null;
   onHoverConstraint: (id: ConstraintId | null) => void;
   onSelectEntity: (id: EntityId, multi: boolean) => void;
@@ -134,6 +152,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onChangeTab,
   selectedEntities,
   editingGroupId,
+  constraintFilter,
+  onChangeConstraintFilter,
   hoveredConstraintId,
   onHoverConstraint,
   onSelectEntity,
@@ -190,10 +210,50 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [newLayerStyle, setNewLayerStyle] = useState<LayerLineStyle>('DASHED');
   const [editingLayerId, setEditingLayerId] = useState<LayerId | null>(null);
   const [editingLayerNameDraft, setEditingLayerNameDraft] = useState<string>('');
+  const [rememberedGeoTypes, setRememberedGeoTypes] = useState<ConstraintType[]>([]);
+  const [geoTypeGridExpanded, setGeoTypeGridExpanded] = useState<boolean>(false);
 
   const allConstraints = Object.values(doc.constraints);
   const dimConstraints = allConstraints.filter((c) => CONSTRAINT_META[c.type].isDimensional);
   const geoConstraints = allConstraints.filter((c) => !CONSTRAINT_META[c.type].isDimensional);
+  const filterState = computeConstraintFilterState(doc, constraintFilter);
+  const geoFilterActive = isGeometricConstraintFilter(constraintFilter);
+  const activeGeoTypes = getActiveGeometricFilterTypes(constraintFilter);
+  const activeGeoTypeSet = new Set<ConstraintType>(activeGeoTypes);
+  const visibleGeoConstraints = geoFilterActive
+    ? geoConstraints.filter((c) => isConstraintVisibleUnderFilter(c, constraintFilter))
+    : geoConstraints;
+
+  const handleToggleGeoFilterSwitch = () => {
+    if (geoFilterActive) {
+      if (activeGeoTypes.length > 0) {
+        setRememberedGeoTypes(activeGeoTypes);
+      }
+      onChangeConstraintFilter('ALL');
+      return;
+    }
+    const nextTypes =
+      rememberedGeoTypes.length > 0
+        ? rememberedGeoTypes
+        : getDefaultGeometricFilterTypesForDoc(doc);
+    setRememberedGeoTypes(nextTypes);
+    onChangeConstraintFilter(normalizeGeometricFilterTypes(nextTypes));
+  };
+
+  const handleApplyGeoPreset = (types: ConstraintType[]) => {
+    setRememberedGeoTypes(types);
+    onChangeConstraintFilter(normalizeGeometricFilterTypes(types));
+  };
+
+  const handleToggleSingleGeoType = (type: ConstraintType) => {
+    const nextFilter = toggleGeometricFilterType(constraintFilter, type);
+    const nextTypes = getActiveGeometricFilterTypes(nextFilter);
+    if (nextTypes.length > 0) {
+      setRememberedGeoTypes(nextTypes);
+    }
+    onChangeConstraintFilter(nextFilter);
+  };
+
   const allEntities = Object.values(doc.entities);
   const docLayers = getDocumentLayers(doc);
   const activeLayerId = getActiveLayerId(doc);
@@ -466,6 +526,182 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               )}
             </section>
 
+            {/* Geometric Constraint Type Filter Switch & Multi-Type Selector */}
+            <section
+              className="px-4 py-3 bg-white"
+              data-testid="geo-constraint-filter-section"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Filter
+                    className={`w-3.5 h-3.5 shrink-0 transition-colors ${
+                      geoFilterActive ? 'text-violet-600' : 'text-slate-400'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span className="text-xs font-semibold text-slate-800 whitespace-nowrap">
+                    几何约束过滤
+                  </span>
+                  <span
+                    className={`text-[11px] font-mono tabular-nums truncate ${
+                      geoFilterActive ? 'text-violet-700 font-medium' : 'text-slate-400'
+                    }`}
+                    data-testid="geo-filter-summary"
+                  >
+                    {geoFilterActive
+                      ? `${visibleGeoConstraints.length}/${geoConstraints.length}`
+                      : `全部 ${geoConstraints.length}`}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {!geoFilterActive && (
+                    <button
+                      type="button"
+                      onClick={() => setGeoTypeGridExpanded((v) => !v)}
+                      data-testid="geo-filter-expand-btn"
+                      className="text-[11px] text-slate-500 hover:text-slate-800 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      {geoTypeGridExpanded ? '收起类型' : '按类型'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={geoFilterActive}
+                    aria-label="启用几何约束类型过滤"
+                    data-testid="geo-filter-switch"
+                    onClick={handleToggleGeoFilterSwitch}
+                    className={`relative inline-flex h-[18px] w-8 items-center rounded-full transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-600 focus-visible:ring-offset-1 ${
+                      geoFilterActive ? 'bg-violet-600' : 'bg-slate-300'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-2xs transition-transform ${
+                        geoFilterActive ? 'translate-x-4' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </button>
+                </div>
+              </div>
+
+              {/* 1-Click Quick Preset Segmented Bar */}
+              <div
+                className="mt-2 grid grid-cols-4 gap-1 p-0.5 bg-slate-100 rounded-md"
+                role="group"
+                aria-label="几何约束快捷过滤"
+              >
+                <button
+                  type="button"
+                  data-testid="geo-filter-preset-ALL"
+                  aria-pressed={!geoFilterActive}
+                  onClick={() => {
+                    if (geoFilterActive && activeGeoTypes.length > 0) {
+                      setRememberedGeoTypes(activeGeoTypes);
+                    }
+                    onChangeConstraintFilter('ALL');
+                  }}
+                  className={`py-1 text-[11px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                    !geoFilterActive
+                      ? 'bg-white text-slate-900 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  全部
+                </button>
+                {GEOMETRIC_FILTER_PRESETS.filter((p) => p.id !== 'PARALLEL_PERPENDICULAR').map(
+                  (preset) => {
+                    const isPresetActive = matchesGeometricFilterPreset(
+                      constraintFilter,
+                      preset.id
+                    );
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        data-testid={`geo-filter-preset-${preset.id}`}
+                        aria-pressed={isPresetActive}
+                        title={`只显示${preset.label}`}
+                        onClick={() => handleApplyGeoPreset(preset.types)}
+                        className={`py-1 text-[11px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                          isPresetActive
+                            ? 'bg-white text-violet-700 shadow-2xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {preset.shortLabel}
+                      </button>
+                    );
+                  }
+                )}
+              </div>
+
+              {/* Multi-Select Geometric Type Toggle Matrix */}
+              {(geoFilterActive || geoTypeGridExpanded) && (
+                <div
+                  className="mt-2.5 pt-2.5 border-t border-slate-100"
+                  data-testid="geo-filter-type-grid"
+                >
+                  <div className="flex items-center justify-between mb-1.5">
+                    <span className="text-[11px] text-slate-500">
+                      {geoFilterActive
+                        ? `仅显示：${describeConstraintFilter(constraintFilter)}`
+                        : '点选任意几何约束类型过滤画布'}
+                    </span>
+                    {geoFilterActive && (
+                      <button
+                        type="button"
+                        onClick={() => onChangeConstraintFilter('ALL')}
+                        data-testid="geo-filter-reset-btn"
+                        className="text-[11px] font-medium text-violet-700 hover:text-violet-900 cursor-pointer whitespace-nowrap"
+                      >
+                        重置
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    {GEOMETRIC_FILTER_TYPES.map((type) => {
+                      const meta = CONSTRAINT_META[type];
+                      const count = filterState.countsByType[type] ?? 0;
+                      const isSelected = activeGeoTypeSet.has(type);
+                      return (
+                        <button
+                          key={type}
+                          type="button"
+                          data-testid={`geo-filter-type-${type}`}
+                          aria-pressed={isSelected}
+                          onClick={() => handleToggleSingleGeoType(type)}
+                          className={`flex items-center justify-between gap-1 px-1.5 py-1 rounded border text-[11px] transition-colors cursor-pointer whitespace-nowrap ${
+                            isSelected
+                              ? 'bg-violet-50 border-violet-300 text-violet-800 font-medium'
+                              : count > 0
+                                ? 'bg-white border-slate-200 text-slate-700 hover:border-slate-300 hover:bg-slate-50'
+                                : 'bg-slate-50/60 border-slate-200/70 text-slate-400 hover:border-slate-300 hover:text-slate-600'
+                          }`}
+                        >
+                          <span className="inline-flex items-center gap-1 min-w-0">
+                            <span className="font-mono text-[10px] shrink-0">{meta.symbol}</span>
+                            <span className="truncate">{meta.label}</span>
+                          </span>
+                          <span
+                            className={`font-mono tabular-nums text-[10px] shrink-0 ${
+                              isSelected
+                                ? 'text-violet-600'
+                                : count > 0
+                                  ? 'text-slate-500'
+                                  : 'text-slate-300'
+                            }`}
+                          >
+                            {count}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </section>
+
             {/* Dimensional Constraints Section */}
             <section className="p-4">
               <div className="flex items-center justify-between mb-2">
@@ -651,21 +887,54 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </section>
 
             {/* Geometric Constraints Section */}
-            <section className="p-4">
-              <div className="flex items-center justify-between mb-2">
-                <h2 className="text-xs font-semibold text-slate-800">
-                  几何关系约束（{geoConstraints.length}）
+            <section className="p-4" data-testid="geo-constraints-list-section">
+              <div className="flex items-center justify-between mb-2 gap-2">
+                <h2 className="text-xs font-semibold text-slate-800 whitespace-nowrap">
+                  几何关系约束（
+                  <span className="font-mono tabular-nums">
+                    {geoFilterActive
+                      ? `${visibleGeoConstraints.length}/${geoConstraints.length}`
+                      : geoConstraints.length}
+                  </span>
+                  ）
                 </h2>
-                <span className="text-[11px] text-slate-400">悬停高亮图元</span>
+                {geoFilterActive ? (
+                  <button
+                    type="button"
+                    onClick={() => onChangeConstraintFilter('ALL')}
+                    className="text-[11px] font-medium text-violet-700 hover:text-violet-900 cursor-pointer whitespace-nowrap"
+                  >
+                    显示全部
+                  </button>
+                ) : (
+                  <span className="text-[11px] text-slate-400 whitespace-nowrap">悬停高亮图元</span>
+                )}
               </div>
 
               {geoConstraints.length === 0 ? (
                 <p className="text-xs text-slate-400 py-2">
                   暂无几何约束。选择直线或圆后可施加水平、垂直、平行、同心等关系。
                 </p>
+              ) : visibleGeoConstraints.length === 0 ? (
+                <div
+                  className="py-3 text-center rounded-md border border-dashed border-slate-200 bg-slate-50/70 px-3"
+                  data-testid="geo-constraints-filtered-empty"
+                >
+                  <p className="text-xs text-slate-500">
+                    当前图纸暂无「{describeConstraintFilter(constraintFilter)}」几何约束
+                  </p>
+                  <button
+                    type="button"
+                    data-testid="geo-filter-empty-reset"
+                    onClick={() => onChangeConstraintFilter('ALL')}
+                    className="mt-2 px-2.5 py-1 text-[11px] font-medium text-violet-700 bg-white border border-violet-200 hover:bg-violet-50 rounded transition-colors cursor-pointer"
+                  >
+                    显示全部几何约束
+                  </button>
+                </div>
               ) : (
-                <ul className="divide-y divide-slate-100">
-                  {geoConstraints.map((c) => {
+                <ul className="divide-y divide-slate-100" data-testid="geo-constraints-list">
+                  {visibleGeoConstraints.map((c) => {
                     const meta = CONSTRAINT_META[c.type];
                     const targetLabel =
                       c.type === 'OFFSET' && c.points && c.points.length >= 2 && c.offsetVec

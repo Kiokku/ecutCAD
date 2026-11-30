@@ -4,6 +4,7 @@ import { Vec2 } from './math';
 import { solveDocument } from './solver';
 import {
   CadDocument,
+  ConstraintId,
   EntityId,
   GroupId,
   LineEntity,
@@ -395,21 +396,195 @@ function getEntityPointIds(doc: CadDocument, entityId: EntityId): PointId[] {
   return [];
 }
 
+export interface FixedDragBlockInfo {
+  fixedPointIds: PointId[];
+  fixedConstraintIds: ConstraintId[];
+  reason: 'RIGID_MOVE_ANCHORED' | 'VERTEX_FIXED' | 'EDGE_FIXED';
+}
+
+export interface DragApplicationResult {
+  doc: CadDocument;
+  moved: boolean;
+  blockedByFixed: FixedDragBlockInfo | null;
+}
+
+/** Collect all explicitly fixed points (via FIXED constraint or point.fixed), propagated through COINCIDENT. */
+export function collectFixedPointIds(doc: CadDocument): Set<PointId> {
+  const fixed = new Set<PointId>();
+  for (const pt of Object.values(doc.points)) {
+    if (pt.fixed) fixed.add(pt.id);
+  }
+  for (const c of Object.values(doc.constraints)) {
+    if (c.type !== 'FIXED') continue;
+    for (const pid of c.points ?? []) fixed.add(pid);
+    for (const eid of c.entities) {
+      for (const pid of getEntityPointIds(doc, eid)) fixed.add(pid);
+    }
+  }
+
+  // Propagate through COINCIDENT constraints
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const c of Object.values(doc.constraints)) {
+      const pts = c.points ?? [];
+      if (c.type !== 'COINCIDENT' || pts.length < 2) continue;
+      const anyFixed = pts.some((pid) => fixed.has(pid));
+      if (anyFixed) {
+        for (const pid of pts) {
+          if (!fixed.has(pid)) {
+            fixed.add(pid);
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+  return fixed;
+}
+
 /**
- * Apply a drag update to a CadDocument while cleanly enforcing the separation
- * between RIGID_MOVE (zero size distortion) and RESIZE (solver-driven deformation).
+ * Find FIXED point IDs and FIXED constraint IDs reachable from seedPointIds
+ * through shared entities and constraints.
  */
-export function applyDragToDocument(
+function findReachableFixedAnchors(
+  doc: CadDocument,
+  seedPointIds: Iterable<PointId>,
+  fixedPts: Set<PointId>
+): { fixedPointIds: PointId[]; fixedConstraintIds: ConstraintId[] } {
+  const adj = new Map<PointId, Set<PointId>>();
+  const linkGroup = (pts: PointId[]) => {
+    for (let i = 0; i < pts.length; i++) {
+      let s = adj.get(pts[i]);
+      if (!s) {
+        s = new Set<PointId>();
+        adj.set(pts[i], s);
+      }
+      for (let j = 0; j < pts.length; j++) {
+        if (i !== j) s.add(pts[j]);
+      }
+    }
+  };
+
+  for (const e of Object.values(doc.entities)) {
+    linkGroup(getEntityPointIds(doc, e.id));
+  }
+  for (const c of Object.values(doc.constraints)) {
+    const pts = new Set<PointId>(c.points);
+    for (const eid of c.entities) {
+      for (const pid of getEntityPointIds(doc, eid)) pts.add(pid);
+    }
+    linkGroup(Array.from(pts));
+  }
+
+  const visited = new Set<PointId>();
+  const queue: PointId[] = [];
+  for (const pid of seedPointIds) {
+    if (!visited.has(pid)) {
+      visited.add(pid);
+      queue.push(pid);
+    }
+  }
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    for (const nxt of adj.get(cur) ?? []) {
+      if (!visited.has(nxt)) {
+        visited.add(nxt);
+        queue.push(nxt);
+      }
+    }
+  }
+
+  const foundPts: PointId[] = [];
+  for (const pid of visited) {
+    if (fixedPts.has(pid)) foundPts.push(pid);
+  }
+  const foundPtSet = new Set<PointId>(foundPts);
+  const foundConstraints: ConstraintId[] = [];
+  for (const c of Object.values(doc.constraints)) {
+    if (c.type !== 'FIXED') continue;
+    const cPts = new Set<PointId>(c.points);
+    for (const eid of c.entities) {
+      for (const pid of getEntityPointIds(doc, eid)) cPts.add(pid);
+    }
+    for (const pid of cPts) {
+      if (foundPtSet.has(pid)) {
+        foundConstraints.push(c.id);
+        break;
+      }
+    }
+  }
+
+  return { fixedPointIds: foundPts, fixedConstraintIds: foundConstraints };
+}
+
+/** Minimum requested drag distance (mm) before surfacing a "blocked by FIXED" toast */
+const FIXED_BLOCK_NOTIFY_THRESHOLD_MM = 1.5;
+
+/**
+ * Apply a drag update to a CadDocument and report whether motion succeeded or
+ * was blocked by a FIXED constraint (so the UI can display a toast once per drag).
+ */
+export function applyDragWithFeedback(
   doc: CadDocument,
   targets: DragTargetPoint[],
   mode: DragActionKind
-): CadDocument {
+): DragApplicationResult {
   const unlockedTargets = targets.filter((t) => !isPointLocked(doc, t.pointId));
-  if (unlockedTargets.length === 0) return doc;
+  if (unlockedTargets.length === 0) {
+    return { doc, moved: false, blockedByFixed: null };
+  }
+
+  let maxRequestedDist = 0;
+  for (const t of unlockedTargets) {
+    const cur = doc.points[t.pointId];
+    if (!cur) continue;
+    const d = Math.hypot(t.x - cur.x, t.y - cur.y);
+    if (d > maxRequestedDist) maxRequestedDist = d;
+  }
+
+  const fixedPts = collectFixedPointIds(doc);
+  const targetSet = new Set<PointId>(unlockedTargets.map((t) => t.pointId));
+  const directFixedPts = unlockedTargets
+    .map((t) => t.pointId)
+    .filter((pid) => fixedPts.has(pid));
+
+  const collectFixedConstraintIdsForPoints = (pts: Set<PointId>): ConstraintId[] => {
+    const out: ConstraintId[] = [];
+    for (const c of Object.values(doc.constraints)) {
+      if (c.type !== 'FIXED') continue;
+      const cPts = new Set<PointId>(c.points);
+      for (const eid of c.entities) {
+        for (const pid of getEntityPointIds(doc, eid)) cPts.add(pid);
+      }
+      for (const pid of cPts) {
+        if (pts.has(pid)) {
+          out.push(c.id);
+          break;
+        }
+      }
+    }
+    return out;
+  };
+
+  // 1. Direct FIXED vertex drag: always blocked without running unnecessary solver iterations
+  if (mode === 'VERTEX_RESIZE' && directFixedPts.length > 0) {
+    const directSet = new Set<PointId>(directFixedPts);
+    return {
+      doc,
+      moved: false,
+      blockedByFixed:
+        maxRequestedDist >= FIXED_BLOCK_NOTIFY_THRESHOLD_MM
+          ? {
+              fixedPointIds: directFixedPts,
+              fixedConstraintIds: collectFixedConstraintIdsForPoints(directSet),
+              reason: 'VERTEX_FIXED',
+            }
+          : null,
+    };
+  }
 
   if (mode === 'RIGID_MOVE') {
-    const targetSet = new Set<PointId>(unlockedTargets.map((t) => t.pointId));
-    let hasFixedAnchor = false;
     let hasExternalPositionalLink = false;
 
     for (const c of Object.values(doc.constraints)) {
@@ -430,7 +605,11 @@ export function applyDragToDocument(
       if (!touchesInside) continue;
 
       if (c.type === 'FIXED') {
-        hasFixedAnchor = true;
+        for (const pid of touchedPts) {
+          if (targetSet.has(pid) && !directFixedPts.includes(pid)) {
+            directFixedPts.push(pid);
+          }
+        }
         break;
       }
 
@@ -457,8 +636,20 @@ export function applyDragToDocument(
 
     // If any point in the rigidly moved selection is anchored by FIXED, do not stretch
     // the remaining vertices away from the fixed anchor (preserves pure Move-only contract).
-    if (hasFixedAnchor) {
-      return doc;
+    if (directFixedPts.length > 0) {
+      const directSet = new Set<PointId>(directFixedPts);
+      return {
+        doc,
+        moved: false,
+        blockedByFixed:
+          maxRequestedDist >= FIXED_BLOCK_NOTIFY_THRESHOLD_MM
+            ? {
+                fixedPointIds: directFixedPts,
+                fixedConstraintIds: collectFixedConstraintIdsForPoints(directSet),
+                reason: 'RIGID_MOVE_ANCHORED',
+              }
+            : null,
+      };
     }
 
     // Free rigid component (e.g., freshly drawn or box-selected rectangle, group, standalone line/circle):
@@ -472,8 +663,12 @@ export function applyDragToDocument(
         }
       }
       return {
-        ...doc,
-        points: nextPoints,
+        doc: {
+          ...doc,
+          points: nextPoints,
+        },
+        moved: maxRequestedDist > 1e-6,
+        blockedByFixed: null,
       };
     }
   }
@@ -483,9 +678,73 @@ export function applyDragToDocument(
     maxIterations: 22,
     softPulls: unlockedTargets.map((t) => ({ ...t, weight: 0.08 })),
   });
+
+  // Check actual displacement across dragged points to detect immobilization by a FIXED anchor.
+  // Because drag softPulls have finite weight (0.08 vs hard constraint weight 1.0), an immobilized
+  // point can exhibit ~0.6%–3% elastic compliance during a large drag; treat displacement under
+  // max(0.05mm, 8% of requested drag) as immobilized and snap cleanly back to original `doc`.
+  let maxActualDist = 0;
+  for (const t of unlockedTargets) {
+    const before = doc.points[t.pointId];
+    const after = res.points[t.pointId];
+    if (!before || !after) continue;
+    const d = Math.hypot(after.x - before.x, after.y - before.y);
+    if (d > maxActualDist) maxActualDist = d;
+  }
+
+  const isImmobilized =
+    maxRequestedDist > 1e-4 &&
+    maxActualDist < Math.max(0.05, maxRequestedDist * 0.08);
+
+  if (isImmobilized) {
+    const reachable =
+      directFixedPts.length > 0
+        ? {
+            fixedPointIds: directFixedPts,
+            fixedConstraintIds: collectFixedConstraintIdsForPoints(new Set(directFixedPts)),
+          }
+        : findReachableFixedAnchors(doc, targetSet, fixedPts);
+
+    if (reachable.fixedPointIds.length > 0) {
+      const reason: FixedDragBlockInfo['reason'] =
+        mode === 'RIGID_MOVE'
+          ? 'RIGID_MOVE_ANCHORED'
+          : mode === 'EDGE_NORMAL_RESIZE'
+            ? 'EDGE_FIXED'
+            : 'VERTEX_FIXED';
+      return {
+        doc,
+        moved: false,
+        blockedByFixed:
+          maxRequestedDist >= FIXED_BLOCK_NOTIFY_THRESHOLD_MM
+            ? {
+                fixedPointIds: reachable.fixedPointIds,
+                fixedConstraintIds: reachable.fixedConstraintIds,
+                reason,
+              }
+            : null,
+      };
+    }
+  }
+
   return {
-    ...doc,
-    points: res.points,
-    entities: res.entities,
+    doc: {
+      ...doc,
+      points: res.points,
+      entities: res.entities,
+    },
+    moved: maxActualDist > 1e-6,
+    blockedByFixed: null,
   };
+}
+
+/**
+ * Convenience wrapper returning only the updated CadDocument.
+ */
+export function applyDragToDocument(
+  doc: CadDocument,
+  targets: DragTargetPoint[],
+  mode: DragActionKind
+): CadDocument {
+  return applyDragWithFeedback(doc, targets, mode).doc;
 }
