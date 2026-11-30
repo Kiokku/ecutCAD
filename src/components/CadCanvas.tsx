@@ -56,6 +56,16 @@ import {
 import { computeConstraintMarkers, MarkerCategory } from '../cad/constraintMarkers';
 import { computeDocumentBounds } from '../cad/document';
 import {
+  computeDragTargets,
+  DragActionKind,
+  EdgeNormalAxis,
+  extractSelectedClosedPolygons,
+  findConnectedContourEntityIds,
+  getConnectedEdgeNormalAxis,
+  isPointInsideSelectedClosedPolygon,
+  resolveEntityDragPlan,
+} from '../cad/dragMode';
+import {
   collectDragPointIdsForEntities,
   computeGroupBounds,
   expandSelectionByGroups,
@@ -165,7 +175,11 @@ interface CadCanvasProps {
   onCreateArc: (center: { x: number; y: number; existingId?: PointId }, p1: Vec2, p2: Vec2, radius: number) => void;
   onCornerToolPick: (lineId: EntityId) => void;
   onDimensionToolPick: (entityId: EntityId) => void;
-  onDragPoints: (targets: { pointId: PointId; x: number; y: number }[], isEnd: boolean) => void;
+  onDragPoints: (
+    targets: { pointId: PointId; x: number; y: number }[],
+    isEnd: boolean,
+    mode?: DragActionKind
+  ) => void;
   onEditDimensionValue: (constraintId: ConstraintId, newValue: number) => void;
   onSwitchAngleMode: (constraintId: ConstraintId, action: AngleSwitchAction) => void;
   onApplySmartConstraint: (candidate: Omit<CadConstraint, 'id'>) => void;
@@ -312,6 +326,10 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
 
   const [hoveredEntityId, setHoveredEntityId] = useState<EntityId | null>(null);
   const [hoveredPointId, setHoveredPointId] = useState<PointId | null>(null);
+  const [hoveredSelectCursor, setHoveredSelectCursor] = useState<
+    'move' | 'ns-resize' | 'ew-resize' | 'pointer' | null
+  >(null);
+  const [activeDragMode, setActiveDragMode] = useState<DragActionKind | null>(null);
   const [hoveredMarkerTip, setHoveredMarkerTip] = useState<{
     sx: number;
     sy: number;
@@ -457,6 +475,11 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
     pointIds: PointId[];
     origPositions: Record<PointId, Vec2>;
     startWorld: Vec2;
+    mode: DragActionKind;
+    normalAxis: EdgeNormalAxis | null;
+    didDrag: boolean;
+    deferredClickSelection: EntityId[] | null;
+    clearSelectionOnClick: boolean;
   } | null>(null);
   const dimHitBoxesRef = useRef<DimensionHitBox[]>([]);
   const constraintHitBoxesRef = useRef<ConstraintHitBox[]>([]);
@@ -1149,6 +1172,26 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       hoveredGroup && hoveredGroup.id !== editingGroupId
         ? new Set<EntityId>(hoveredGroup.entityIds)
         : null;
+
+    // 2.4 Subtle translucent interior fill for selected closed polygons (visual affordance for rigid interior drag)
+    if (tool === 'SELECT' && selectedEntities.length >= 3) {
+      const selectedPolys = extractSelectedClosedPolygons(doc, selectedEntities);
+      for (const poly of selectedPolys) {
+        if (poly.length < 3) continue;
+        ctx.save();
+        ctx.beginPath();
+        const first = worldToScreen(poly[0].x, poly[0].y);
+        ctx.moveTo(first.x, first.y);
+        for (let i = 1; i < poly.length; i++) {
+          const p = worldToScreen(poly[i].x, poly[i].y);
+          ctx.lineTo(p.x, p.y);
+        }
+        ctx.closePath();
+        ctx.fillStyle = 'rgba(37, 99, 235, 0.055)';
+        ctx.fill();
+        ctx.restore();
+      }
+    }
 
     // 2.5 Draw Entity Group Bounding Frames & Unit Badges
     if (allGroups.length > 0) {
@@ -3337,6 +3380,11 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
               pointIds: pids,
               origPositions,
               startWorld: rawW,
+              mode: 'RIGID_MOVE',
+              normalAxis: null,
+              didDrag: false,
+              deferredClickSelection: null,
+              clearSelectionOnClick: false,
             };
           }
           return;
@@ -3349,13 +3397,18 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
           : [hit.pointId];
         onSelectEntities(e.shiftKey ? selectedEntities : [], nextPts);
 
-        // Begin live parametric dragging of this vertex!
+        // Begin live parametric dragging of this vertex (pure corner/vertex resize)
         const pt = doc.points[hit.pointId];
         if (pt) {
           draggingRef.current = {
             pointIds: [hit.pointId],
             origPositions: { [hit.pointId]: { x: pt.x, y: pt.y } },
             startWorld: rawW,
+            mode: 'VERTEX_RESIZE',
+            normalAxis: null,
+            didDrag: false,
+            deferredClickSelection: null,
+            clearSelectionOnClick: false,
           };
         }
         return;
@@ -3376,22 +3429,27 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
           }
         }
 
-        const nextEnts = toggleEntityWithGroupAwareness(
+        const dragPlan = resolveEntityDragPlan(
           doc,
           selectedEntities,
           hit.entityId,
-          e.shiftKey,
-          effectiveEditGroupId
-        ).filter((id) => isEntityVisible(doc, id) && !isEntityLocked(doc, id));
-        onSelectEntities(nextEnts, e.shiftKey ? selectedPoints : []);
+          effectiveEditGroupId,
+          e.shiftKey
+        );
 
-        // Begin live parametric dragging: whole group when not editing that group, else single entity
-        const hitGroup = findGroupForEntity(doc, hit.entityId);
-        const dragEntityIds =
-          hitGroup && hitGroup.id !== effectiveEditGroupId
-            ? hitGroup.entityIds
-            : [hit.entityId];
-        const pids = collectDragPointIdsForEntities(doc, dragEntityIds).filter(
+        // Preserve multi-selection while dragging an already-selected entity (narrow on click-without-drag)
+        if (!dragPlan.deferredClickSelection) {
+          const nextEnts = toggleEntityWithGroupAwareness(
+            doc,
+            selectedEntities,
+            hit.entityId,
+            e.shiftKey,
+            effectiveEditGroupId
+          ).filter((id) => isEntityVisible(doc, id) && !isEntityLocked(doc, id));
+          onSelectEntities(nextEnts, e.shiftKey ? selectedPoints : []);
+        }
+
+        const pids = collectDragPointIdsForEntities(doc, dragPlan.dragEntityIds).filter(
           (pid) => !isPointLocked(doc, pid)
         );
         if (pids.length > 0) {
@@ -3405,9 +3463,44 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
             pointIds: pids,
             origPositions,
             startWorld: rawW,
+            mode: dragPlan.mode,
+            normalAxis: dragPlan.normalAxis,
+            didDrag: false,
+            deferredClickSelection: dragPlan.deferredClickSelection,
+            clearSelectionOnClick: false,
           };
         }
         return;
+      }
+
+      // Pressing inside a selected closed polygon (e.g., selected rectangle) initiates pure RIGID_MOVE
+      if (
+        !e.shiftKey &&
+        selectedEntities.length >= 3 &&
+        isPointInsideSelectedClosedPolygon(doc, selectedEntities, rawW)
+      ) {
+        const pids = collectDragPointIdsForEntities(doc, selectedEntities).filter(
+          (pid) => !isPointLocked(doc, pid)
+        );
+        if (pids.length > 0) {
+          const origPositions: Record<PointId, Vec2> = {};
+          for (const pid of pids) {
+            if (doc.points[pid]) {
+              origPositions[pid] = { x: doc.points[pid].x, y: doc.points[pid].y };
+            }
+          }
+          draggingRef.current = {
+            pointIds: pids,
+            origPositions,
+            startWorld: rawW,
+            mode: 'RIGID_MOVE',
+            normalAxis: null,
+            didDrag: false,
+            deferredClickSelection: null,
+            clearSelectionOnClick: true,
+          };
+          return;
+        }
       }
 
       // Pressed on empty canvas space -> begin marquee box selection (or clear on simple click release)
@@ -3705,15 +3798,23 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
     }
 
     if (draggingRef.current) {
-      const dx = w.x - draggingRef.current.startWorld.x;
-      const dy = w.y - draggingRef.current.startWorld.y;
-      if (Math.hypot(dx, dy) > 0.25) {
-        const targets = draggingRef.current.pointIds.map((pid) => ({
-          pointId: pid,
-          x: draggingRef.current!.origPositions[pid].x + dx,
-          y: draggingRef.current!.origPositions[pid].y + dy,
-        }));
-        onDragPoints(targets, false);
+      const drag = draggingRef.current;
+      const dx = w.x - drag.startWorld.x;
+      const dy = w.y - drag.startWorld.y;
+      if (drag.didDrag || Math.hypot(dx, dy) > 0.25) {
+        drag.didDrag = true;
+        if (activeDragMode !== drag.mode) {
+          setActiveDragMode(drag.mode);
+        }
+        const targets = computeDragTargets(
+          drag.pointIds,
+          drag.origPositions,
+          dx,
+          dy,
+          drag.mode,
+          drag.normalAxis
+        );
+        onDragPoints(targets, false, drag.mode);
       }
       return;
     }
@@ -3801,6 +3902,42 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       const hit = hitTest(sx, sy);
       setHoveredEntityId(hit.entityId);
       setHoveredPointId(hit.pointId);
+      if (tool === 'SELECT') {
+        if (hit.pointId) {
+          const ptGroups = findGroupsForPoint(doc, hit.pointId);
+          const lockedGrp = ptGroups.find((g) => g.id !== editingGroupId);
+          setHoveredSelectCursor(lockedGrp ? 'move' : 'pointer');
+        } else if (hit.entityId) {
+          const grp = findGroupForEntity(doc, hit.entityId);
+          const inLockedGrp = Boolean(grp && grp.id !== editingGroupId);
+          if (
+            inLockedGrp ||
+            (selectedEntities.length > 1 && selectedEntities.includes(hit.entityId))
+          ) {
+            setHoveredSelectCursor('move');
+          } else {
+            const norm = getConnectedEdgeNormalAxis(doc, hit.entityId);
+            if (norm?.orientation === 'HORIZONTAL') {
+              setHoveredSelectCursor('ns-resize');
+            } else if (norm?.orientation === 'VERTICAL') {
+              setHoveredSelectCursor('ew-resize');
+            } else {
+              setHoveredSelectCursor('move');
+            }
+          }
+        } else if (
+          selectedEntities.length >= 3 &&
+          isPointInsideSelectedClosedPolygon(doc, selectedEntities, w)
+        ) {
+          setHoveredSelectCursor('move');
+        } else if (hit.markerBox || hit.dimId) {
+          setHoveredSelectCursor('pointer');
+        } else {
+          setHoveredSelectCursor(null);
+        }
+      } else {
+        setHoveredSelectCursor(null);
+      }
       if (hit.markerBox) {
         onHoverConstraint(hit.markerBox.constraintId);
         setHoveredMarkerTip({ sx: hit.markerBox.sx, sy: hit.markerBox.sy, text: hit.markerBox.tooltip });
@@ -3814,6 +3951,7 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
     } else {
       setHoveredEntityId(null);
       setHoveredPointId(null);
+      setHoveredSelectCursor(null);
       if (hoveredMarkerTip) {
         setHoveredMarkerTip(null);
         onHoverConstraint(null);
@@ -3825,8 +3963,16 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
   const handleMouseUp = () => {
     isPanningRef.current = false;
     if (draggingRef.current) {
+      const drag = draggingRef.current;
       draggingRef.current = null;
-      onDragPoints([], true);
+      setActiveDragMode(null);
+      if (drag.didDrag) {
+        onDragPoints([], true, drag.mode);
+      } else if (drag.deferredClickSelection) {
+        onSelectEntities(drag.deferredClickSelection, []);
+      } else if (drag.clearSelectionOnClick) {
+        onSelectEntities([], []);
+      }
     }
     if (rotateDrag) {
       const committedDeg = rotateDrag.currentAngleDeg;
@@ -3854,6 +4000,12 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       if (grp && editingGroupId !== grp.id) {
         onEnterGroupEdit(grp.id);
         onSelectEntities([hit.entityId], []);
+        return;
+      }
+      // Double-clicking an edge of a closed contour (e.g. rectangle) selects the whole loop for rigid moving
+      const loopIds = findConnectedContourEntityIds(doc, hit.entityId);
+      if (loopIds.length > 1) {
+        onSelectEntities(loopIds, []);
       }
       return;
     }
@@ -3871,6 +4023,22 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       onExitGroupEdit();
     }
   };
+
+  const selectCursorClass =
+    activeDragMode === 'RIGID_MOVE'
+      ? 'cursor-grabbing'
+      : hoveredSelectCursor === 'move'
+        ? 'cursor-move'
+        : hoveredSelectCursor === 'ns-resize'
+          ? 'cursor-ns-resize'
+          : hoveredSelectCursor === 'ew-resize'
+            ? 'cursor-ew-resize'
+            : hoveredSelectCursor === 'pointer' ||
+                hoveredEntityId ||
+                hoveredPointId ||
+                hoveredMarkerTip
+              ? 'cursor-pointer'
+              : 'cursor-default';
 
   const cursorClass =
     marqueeBox?.active
@@ -3892,9 +4060,7 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
                 ? 'cursor-pointer'
                 : 'cursor-default'
               : tool === 'SELECT'
-                ? hoveredEntityId || hoveredPointId || hoveredMarkerTip
-                  ? 'cursor-pointer'
-                  : 'cursor-default'
+                ? selectCursorClass
                 : 'cursor-crosshair';
 
   const dofCounts = Object.values(solveResult.entityDof).reduce(
@@ -3955,6 +4121,7 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       data-hidden-entity-count={layerStats.hiddenCount}
       data-locked-entity-count={layerStats.lockedCount}
       data-selected-entities={selectedEntities.join(',')}
+      data-active-drag-mode={activeDragMode ?? 'none'}
       data-entity-count={Object.keys(doc.entities).length}
       data-constraint-count={Object.keys(doc.constraints).length}
     >

@@ -1,6 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  computeRemainingToastMs,
+  getToastAutoDismissMs,
+  TOAST_FADE_DURATION_MS,
+  TOAST_RESUME_MAX_MS,
+  TOAST_RESUME_MIN_MS,
+} from './toastPolicy';
+import {
+  applyDragToDocument,
+  computeDragTargets,
+  findConnectedContourEntityIds,
+  getConnectedEdgeNormalAxis,
+  isPointInsideSelectedClosedPolygon,
+  resolveEntityDragPlan,
+} from './dragMode';
+import {
   addArc,
   addCircle,
   addConstraintRecord,
@@ -2461,6 +2476,143 @@ test('Unsaved changes guard protects new drafts, restored untitled drafts, and m
     )
   );
 });
+
+test('Toast auto-dismiss policy computes deterministic durations per severity, action links, and hover pause/resume', () => {
+  const infoMs = getToastAutoDismissMs({ kind: 'info', detailLength: 24 });
+  const successMs = getToastAutoDismissMs({ kind: 'success', detailLength: 24 });
+  const conflictMs = getToastAutoDismissMs({ kind: 'conflict', detailLength: 24 });
+  const actionMs = getToastAutoDismissMs({
+    kind: 'success',
+    hasInteractiveActions: true,
+    detailLength: 40,
+  });
+  const longDetailMs = getToastAutoDismissMs({ kind: 'info', detailLength: 120 });
+
+  assert.ok(infoMs >= 2500 && infoMs <= 4000, `Expected concise info duration, got ${infoMs}`);
+  assert.ok(successMs >= infoMs, 'Success toast should stay at least as long as info');
+  assert.ok(conflictMs > successMs, 'Conflict alert should give more reading time than success');
+  assert.ok(actionMs > conflictMs, 'Toast with interactive buttons should stay longer');
+  assert.ok(longDetailMs > infoMs, 'Long detail text should extend reading time');
+  assert.ok(TOAST_FADE_DURATION_MS >= 200 && TOAST_FADE_DURATION_MS <= 500);
+
+  // Hover pause / resume math
+  assert.equal(computeRemainingToastMs(3400, 1900), 1500);
+  // Early hover caps post-leave lingering so toast dismisses crisply after reading
+  assert.equal(computeRemainingToastMs(3400, 100), TOAST_RESUME_MAX_MS);
+  // Nearly expired toast still receives minimum grace time after mouse leaves
+  assert.equal(computeRemainingToastMs(3400, 3200), TOAST_RESUME_MIN_MS);
+  assert.equal(computeRemainingToastMs(3400, 5000), TOAST_RESUME_MIN_MS);
+  // Negative elapsed clocks are clamped safely
+  assert.equal(computeRemainingToastMs(3400, -50), TOAST_RESUME_MAX_MS);
+});
+
+test('Drag mode cleanly separates rigid rectangle move (zero size change) from single-edge normal-axis resize', () => {
+  const { doc: rectDoc, entityIds } = addParametricRectangle(
+    createEmptyDocument('rect-drag'),
+    0,
+    0,
+    100,
+    60
+  );
+  const [lBottom, lRight, lTop, lLeft] = entityIds;
+
+  // Helper to measure rectangle width, height, and bounding box
+  const measureRect = (d: typeof rectDoc) => {
+    const xs = Object.values(d.points).map((p) => p.x);
+    const ys = Object.values(d.points).map((p) => p.y);
+    const minX = Math.min(...xs);
+    const maxX = Math.max(...xs);
+    const minY = Math.min(...ys);
+    const maxY = Math.max(...ys);
+    return { minX, maxX, minY, maxY, width: maxX - minX, height: maxY - minY };
+  };
+
+  // 1. Multi-selected rectangle edge press preserves all 4 edges in RIGID_MOVE mode
+  const multiPlan = resolveEntityDragPlan(rectDoc, entityIds, lBottom, null, false);
+  assert.equal(multiPlan.mode, 'RIGID_MOVE');
+  assert.equal(multiPlan.dragEntityIds.length, 4);
+  assert.deepEqual(multiPlan.deferredClickSelection, [lBottom]);
+
+  // 2. Dragging all 4 selected rectangle edges diagonally by (+73.5, -42.25) translates rigidly with 0.000mm size change
+  const allPids = collectDragPointIdsForEntities(rectDoc, multiPlan.dragEntityIds);
+  const origAll: Record<string, { x: number; y: number }> = {};
+  for (const pid of allPids) {
+    origAll[pid] = { x: rectDoc.points[pid].x, y: rectDoc.points[pid].y };
+  }
+  const moveTargets = computeDragTargets(allPids, origAll, 73.5, -42.25, multiPlan.mode, null);
+  const movedDoc = applyDragToDocument(rectDoc, moveTargets, multiPlan.mode);
+  const movedBox = measureRect(movedDoc);
+  assert.ok(Math.abs(movedBox.width - 100) < 1e-6, `Width drifted: ${movedBox.width}`);
+  assert.ok(Math.abs(movedBox.height - 60) < 1e-6, `Height drifted: ${movedBox.height}`);
+  assert.ok(Math.abs(movedBox.minX - 73.5) < 1e-6);
+  assert.ok(Math.abs(movedBox.minY - -42.25) < 1e-6);
+
+  // 3. Single-edge drag on bottom horizontal edge uses EDGE_NORMAL_RESIZE (0, 1):
+  //    diagonal drag (+50, -25) changes ONLY height (60 -> 85), with ZERO X-shift and ZERO width change!
+  const singleBottomPlan = resolveEntityDragPlan(rectDoc, [lBottom], lBottom, null, false);
+  assert.equal(singleBottomPlan.mode, 'EDGE_NORMAL_RESIZE');
+  assert.equal(singleBottomPlan.normalAxis?.orientation, 'HORIZONTAL');
+  const bottomPids = collectDragPointIdsForEntities(rectDoc, [lBottom]);
+  const origBottom: Record<string, { x: number; y: number }> = {};
+  for (const pid of bottomPids) {
+    origBottom[pid] = { x: rectDoc.points[pid].x, y: rectDoc.points[pid].y };
+  }
+  const resizeTargets = computeDragTargets(
+    bottomPids,
+    origBottom,
+    50,
+    -25,
+    singleBottomPlan.mode,
+    singleBottomPlan.normalAxis
+  );
+  const resizedDoc = applyDragToDocument(rectDoc, resizeTargets, singleBottomPlan.mode);
+  const resizedBox = measureRect(resizedDoc);
+  assert.ok(Math.abs(resizedBox.minX - 0) < 1e-4, `X drifted during H-edge resize: ${resizedBox.minX}`);
+  assert.ok(Math.abs(resizedBox.maxX - 100) < 1e-4, `maxX drifted: ${resizedBox.maxX}`);
+  assert.ok(Math.abs(resizedBox.width - 100) < 1e-4, `Width changed during H-edge resize: ${resizedBox.width}`);
+  assert.ok(Math.abs(resizedBox.height - 85) < 1e-2, `Height should be 85, got ${resizedBox.height}`);
+  assert.ok(Math.abs(resizedBox.maxY - 60) < 1e-4, `Top edge should stay anchored at 60, got ${resizedBox.maxY}`);
+
+  // 4. Vertical edge normal axis is VERTICAL (1, 0)
+  assert.equal(getConnectedEdgeNormalAxis(rectDoc, lRight)?.orientation, 'VERTICAL');
+  assert.equal(getConnectedEdgeNormalAxis(rectDoc, lLeft)?.orientation, 'VERTICAL');
+
+  // 5. Standalone disconnected line returns null normalAxis and uses RIGID_MOVE
+  const soloDoc = createEmptyDocument('solo-line');
+  const sp1 = addPoint(soloDoc, 0, 0);
+  const sp2 = addPoint(soloDoc, 50, 0);
+  const soloLine = addLine(soloDoc, sp1, sp2);
+  assert.equal(getConnectedEdgeNormalAxis(soloDoc, soloLine.id), null);
+  assert.equal(resolveEntityDragPlan(soloDoc, [soloLine.id], soloLine.id, null, false).mode, 'RIGID_MOVE');
+
+  // 6. Rigid move of a rectangle with a FIXED corner does NOT stretch/resize the rectangle
+  const fixedDoc = createEmptyDocument('fixed-rect');
+  const { doc: rectFixedDoc, entityIds: fixedEnts } = addParametricRectangle(fixedDoc, 0, 0, 100, 60);
+  const firstPid = Object.keys(rectFixedDoc.points)[0];
+  addConstraintRecord(rectFixedDoc, 'FIXED', [], { points: [firstPid] });
+  const fixedPids = collectDragPointIdsForEntities(rectFixedDoc, fixedEnts);
+  const origFixed: Record<string, { x: number; y: number }> = {};
+  for (const pid of fixedPids) {
+    origFixed[pid] = { x: rectFixedDoc.points[pid].x, y: rectFixedDoc.points[pid].y };
+  }
+  const fixedMoved = applyDragToDocument(
+    rectFixedDoc,
+    computeDragTargets(fixedPids, origFixed, 40, 30, 'RIGID_MOVE', null),
+    'RIGID_MOVE'
+  );
+  const fixedBox = measureRect(fixedMoved);
+  assert.ok(Math.abs(fixedBox.width - 100) < 1e-6);
+  assert.ok(Math.abs(fixedBox.height - 60) < 1e-6);
+  assert.ok(Math.abs(fixedBox.minX - 0) < 1e-6);
+
+  // 7. Closed contour loop detection & interior point-in-polygon detection
+  const loop = findConnectedContourEntityIds(rectDoc, lTop);
+  assert.equal(loop.length, 4);
+  assert.equal(isPointInsideSelectedClosedPolygon(rectDoc, entityIds, { x: 50, y: 30 }), true);
+  assert.equal(isPointInsideSelectedClosedPolygon(rectDoc, entityIds, { x: 150, y: 30 }), false);
+});
+
+
 
 
 
