@@ -379,6 +379,59 @@ function compileConstraintEquations(
       break;
     }
 
+    case 'SYMMETRIC': {
+      const axis = getLine(0);
+      if (!axis || !c.points || c.points.length < 2) break;
+      const [pA, pB] = c.points;
+      if (pA === pB || pm.pointX[pA] === undefined || pm.pointX[pB] === undefined) break;
+      // Equation 1: Midpoint of (pA, pB) lies on the infinite symmetry axis line
+      push((q) => {
+        const a1 = getPt(q, pm, axis.p1);
+        const a2 = getPt(q, pm, axis.p2);
+        const ptA = getPt(q, pm, pA);
+        const ptB = getPt(q, pm, pB);
+        const dx = a2.x - a1.x;
+        const dy = a2.y - a1.y;
+        const len = Math.max(1e-4, Math.hypot(dx, dy));
+        const mx = (ptA.x + ptB.x) * 0.5;
+        const my = (ptA.y + ptB.y) * 0.5;
+        return ((mx - a1.x) * dy - (my - a1.y) * dx) / len;
+      });
+      // Equation 2: Vector (pB - pA) is perpendicular to the symmetry axis line
+      push((q) => {
+        const a1 = getPt(q, pm, axis.p1);
+        const a2 = getPt(q, pm, axis.p2);
+        const ptA = getPt(q, pm, pA);
+        const ptB = getPt(q, pm, pB);
+        const dx = a2.x - a1.x;
+        const dy = a2.y - a1.y;
+        const len = Math.max(1e-4, Math.hypot(dx, dy));
+        return ((ptB.x - ptA.x) * dx + (ptB.y - ptA.y) * dy) / len;
+      });
+      break;
+    }
+
+    case 'OFFSET': {
+      if (!c.points || c.points.length < 2 || !c.offsetVec) break;
+      const [srcPid, clonePid] = c.points;
+      if (
+        srcPid === clonePid ||
+        pm.pointX[srcPid] === undefined ||
+        pm.pointX[clonePid] === undefined
+      ) {
+        break;
+      }
+      const { dx, dy } = c.offsetVec;
+      const axis = c.offsetAxis ?? 'XY';
+      if (axis === 'XY' || axis === 'X') {
+        push((q) => q[pm.pointX[clonePid]] - q[pm.pointX[srcPid]] - dx);
+      }
+      if (axis === 'XY' || axis === 'Y') {
+        push((q) => q[pm.pointY[clonePid]] - q[pm.pointY[srcPid]] - dy);
+      }
+      break;
+    }
+
     case 'FIXED': {
       const pid = c.points?.[0];
       if (!pid || pm.pointX[pid] === undefined) break;
@@ -832,6 +885,11 @@ export function solveDocument(
  */
 export function describeConstraintShort(c: CadConstraint): string {
   const meta = CONSTRAINT_META[c.type];
+  if (c.type === 'OFFSET' && c.points && c.points.length >= 2 && c.offsetVec) {
+    const sx = c.offsetVec.dx >= 0 ? `+${c.offsetVec.dx.toFixed(1)}` : c.offsetVec.dx.toFixed(1);
+    const sy = c.offsetVec.dy >= 0 ? `+${c.offsetVec.dy.toFixed(1)}` : c.offsetVec.dy.toFixed(1);
+    return `${meta.label}(${c.points[0]}→${c.points[1]}, ΔX${sx}, ΔY${sy})`;
+  }
   const targets = c.entities.length > 0 ? c.entities.join('-') : c.points?.join('-') ?? '';
   if (meta.isDimensional && c.value !== undefined) {
     const unit = c.type === 'ANGLE' ? '°' : 'mm';

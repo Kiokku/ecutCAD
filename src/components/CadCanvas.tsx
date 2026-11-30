@@ -15,9 +15,24 @@ import {
   ArrowLeftRight,
   RotateCcw,
   RotateCw,
+  FlipHorizontal2,
+  FolderOpen,
+  Group,
+  LayoutGrid,
+  Pencil,
+  Ungroup,
   Check,
   AlertTriangle,
+  Layers,
+  Lock,
+  EyeOff,
 } from 'lucide-react';
+import {
+  computeEntitiesBounds,
+  MAX_ARRAY_DIM,
+  suggestArraySpacing,
+  validateRectangularArrayParams,
+} from '../cad/arrayOps';
 import {
   BOOLEAN_OP_META,
   BooleanOpType,
@@ -40,15 +55,39 @@ import {
 } from '../cad/constraintFilter';
 import { computeConstraintMarkers, MarkerCategory } from '../cad/constraintMarkers';
 import { computeDocumentBounds } from '../cad/document';
+import {
+  collectDragPointIdsForEntities,
+  computeGroupBounds,
+  expandSelectionByGroups,
+  findGroupForEntity,
+  findGroupsForPoint,
+  getDocumentGroups,
+  toggleEntityWithGroupAwareness,
+} from '../cad/groups';
+import {
+  DEFAULT_LAYER_ID,
+  getActiveLayer,
+  getDocumentLayers,
+  getEntityLayer,
+  getHiddenAndLockedEntityCounts,
+  isConstraintVisibleByLayers,
+  isEntityLocked,
+  isEntityVisible,
+  isPointLocked,
+  isPointVisible,
+  LAYER_LINE_STYLE_META,
+} from '../cad/layers';
 import { computeSegmentAngleGeometry, dist, dot, pointToSegmentDist, Vec2 } from '../cad/math';
 import {
   analyzeAngleConstraintVisual,
   AngleSwitchAction,
   computeDefaultRotatePivot,
   findVisualMismatchAngleConstraints,
+  reflectPointAcrossLine,
   RotatePivotInfo,
 } from '../cad/operations';
 import { ANGLE_FLIP_SHORTCUT } from '../cad/shortcuts';
+import { computeEntitiesInMarquee, mergeBoxSelection } from '../cad/selection';
 import { computeSmartRecommendations } from '../cad/smartRecommendations';
 import {
   ArcEntity,
@@ -61,6 +100,7 @@ import {
   ConstraintType,
   DofLevel,
   EntityId,
+  GroupId,
   LineEntity,
   PointId,
   SolveResult,
@@ -140,6 +180,30 @@ interface CadCanvasProps {
     angleDeg: number;
     pivotLabel?: string;
   }) => void;
+  onMirrorEntities: (opts: {
+    entityIds: EntityId[];
+    axisLineId: EntityId;
+    createSymmetryConstraints: boolean;
+  }) => void;
+  onCreateMirrorAxis: (
+    orientation: 'VERTICAL' | 'HORIZONTAL',
+    targetEntityIds: EntityId[]
+  ) => EntityId | null;
+  onApplyRectangularArray: (opts: {
+    entityIds: EntityId[];
+    rows: number;
+    cols: number;
+    rowSpacing: number;
+    colSpacing: number;
+    createConstraints: boolean;
+  }) => void;
+  editingGroupId: GroupId | null;
+  onEnterGroupEdit: (groupId: GroupId) => void;
+  onExitGroupEdit: () => void;
+  onUngroupGroup: (groupId: GroupId) => void;
+  onRenameGroup: (groupId: GroupId, name: string) => void;
+  onOpenLayersTab?: () => void;
+  onLockedEntityAttempt?: (entityId: EntityId, layerName: string) => void;
   onExitToSelect?: () => void;
 }
 
@@ -213,6 +277,16 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
   onToggleBooleanLivePreview,
   onApplyBoolean,
   onRotateEntities,
+  onMirrorEntities,
+  onCreateMirrorAxis,
+  onApplyRectangularArray,
+  editingGroupId,
+  onEnterGroupEdit,
+  onExitGroupEdit,
+  onUngroupGroup,
+  onRenameGroup,
+  onOpenLayersTab,
+  onLockedEntityAttempt,
   onExitToSelect,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -245,6 +319,12 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
   } | null>(null);
   const [hoveredSmartRecId, setHoveredSmartRecId] = useState<string | null>(null);
   const [activeSnap, setActiveSnap] = useState<SnapResult | null>(null);
+  const [renamingGroupHud, setRenamingGroupHud] = useState(false);
+  const [groupHudName, setGroupHudName] = useState('');
+
+  useEffect(() => {
+    setRenamingGroupHud(false);
+  }, [editingGroupId]);
 
   // Interactive drawing draft state
   const [lineStart, setLineStart] = useState<{ x: number; y: number; existingId?: PointId } | null>(null);
@@ -397,10 +477,14 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
 
   const effectiveRotateEntityIds = useMemo(() => {
     if (rotateScope === 'SELECTED' && selectedEntities.length > 0) {
-      return selectedEntities.filter((id) => Boolean(doc.entities[id]));
+      return selectedEntities.filter(
+        (id) => Boolean(doc.entities[id]) && isEntityVisible(doc, id) && !isEntityLocked(doc, id)
+      );
     }
-    return Object.keys(doc.entities);
-  }, [doc.entities, rotateScope, selectedEntities]);
+    return Object.keys(doc.entities).filter(
+      (id) => isEntityVisible(doc, id) && !isEntityLocked(doc, id)
+    );
+  }, [doc, rotateScope, selectedEntities]);
 
   const activeRotatePivot = useMemo<RotatePivotInfo>(() => {
     if (manualRotatePivot) {
@@ -413,8 +497,177 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
     return computeDefaultRotatePivot(doc, effectiveRotateEntityIds, selectedPoints);
   }, [doc, effectiveRotateEntityIds, manualRotatePivot, selectedPoints]);
 
+  // Mirror tool state (source entities, symmetry axis line, pick step, parametric toggle)
+  const [mirrorSourceIds, setMirrorSourceIds] = useState<EntityId[]>([]);
+  const [mirrorAxisId, setMirrorAxisId] = useState<EntityId | null>(null);
+  const [mirrorPickStep, setMirrorPickStep] = useState<'ENTITIES' | 'AXIS'>('ENTITIES');
+  const [mirrorParametric, setMirrorParametric] = useState<boolean>(true);
+  const [hoveredMirrorAxisId, setHoveredMirrorAxisId] = useState<EntityId | null>(null);
+
+  const validMirrorAxisId = useMemo<EntityId | null>(() => {
+    if (!mirrorAxisId) return null;
+    const ent = doc.entities[mirrorAxisId];
+    return ent && ent.type === 'LINE' ? mirrorAxisId : null;
+  }, [doc.entities, mirrorAxisId]);
+
+  const validMirrorSourceIds = useMemo<EntityId[]>(() => {
+    return mirrorSourceIds.filter(
+      (id) => id !== validMirrorAxisId && Boolean(doc.entities[id])
+    );
+  }, [doc.entities, mirrorSourceIds, validMirrorAxisId]);
+
+  const previewMirrorAxisId = useMemo<EntityId | null>(() => {
+    if (tool !== 'MIRROR') return null;
+    if (validMirrorAxisId) return validMirrorAxisId;
+    if (
+      hoveredMirrorAxisId &&
+      doc.entities[hoveredMirrorAxisId]?.type === 'LINE' &&
+      (mirrorPickStep === 'AXIS' ||
+        (validMirrorSourceIds.length > 0 && Boolean(doc.entities[hoveredMirrorAxisId]?.construction)))
+    ) {
+      return hoveredMirrorAxisId;
+    }
+    return null;
+  }, [doc.entities, hoveredMirrorAxisId, mirrorPickStep, tool, validMirrorAxisId, validMirrorSourceIds.length]);
+
+  // Rectangular Matrix Array tool state
+  const [arraySourceIds, setArraySourceIds] = useState<EntityId[]>([]);
+  const [arrayRowsInput, setArrayRowsInput] = useState<string>('2');
+  const [arrayColsInput, setArrayColsInput] = useState<string>('3');
+  const [arrayColSpacingInput, setArrayColSpacingInput] = useState<string>('30');
+  const [arrayRowSpacingInput, setArrayRowSpacingInput] = useState<string>('30');
+  const [arrayParametric, setArrayParametric] = useState<boolean>(true);
+
+  const validArraySourceIds = useMemo<EntityId[]>(() => {
+    return arraySourceIds.filter((id) => Boolean(doc.entities[id]));
+  }, [arraySourceIds, doc.entities]);
+
+  const parsedArrayParams = useMemo(() => {
+    const rows = Number.parseInt(arrayRowsInput, 10);
+    const cols = Number.parseInt(arrayColsInput, 10);
+    const colSpacing = Number.parseFloat(arrayColSpacingInput);
+    const rowSpacing = Number.parseFloat(arrayRowSpacingInput);
+    return { rows, cols, colSpacing, rowSpacing };
+  }, [arrayColsInput, arrayColSpacingInput, arrayRowSpacingInput, arrayRowsInput]);
+
+  const arrayValidation = useMemo(
+    () =>
+      validateRectangularArrayParams(doc, {
+        entityIds: validArraySourceIds,
+        rows: parsedArrayParams.rows,
+        cols: parsedArrayParams.cols,
+        colSpacing: parsedArrayParams.colSpacing,
+        rowSpacing: parsedArrayParams.rowSpacing,
+      }),
+    [doc, parsedArrayParams, validArraySourceIds]
+  );
+
+  // Marquee (box) selection state for SELECT, MIRROR, and ARRAY tools
+  const [marqueeBox, setMarqueeBox] = useState<{
+    target: 'SELECT' | 'MIRROR' | 'ARRAY';
+    startScreen: Vec2;
+    currentScreen: Vec2;
+    startWorld: Vec2;
+    currentWorld: Vec2;
+    additive: boolean;
+    active: boolean;
+  } | null>(null);
+
+  const marqueePreview = useMemo(() => {
+    if (!marqueeBox || !marqueeBox.active) return null;
+    const raw = computeEntitiesInMarquee(doc, marqueeBox.startWorld, marqueeBox.currentWorld, {
+      excludeEntityIds:
+        marqueeBox.target === 'MIRROR' && validMirrorAxisId ? [validMirrorAxisId] : undefined,
+      excludeLocked: marqueeBox.target === 'SELECT',
+    });
+    if (marqueeBox.target === 'SELECT') {
+      const expanded = expandSelectionByGroups(doc, raw.entityIds, editingGroupId).filter(
+        (id) => isEntityVisible(doc, id) && !isEntityLocked(doc, id)
+      );
+      return {
+        ...raw,
+        entityIds: expanded,
+      };
+    }
+    return raw;
+  }, [doc, editingGroupId, marqueeBox, validMirrorAxisId]);
+
+  const commitMarquee = useCallback(() => {
+    if (!marqueeBox) return;
+    if (marqueeBox.active && marqueePreview) {
+      if (marqueeBox.target === 'SELECT') {
+        const nextIds = mergeBoxSelection(
+          selectedEntities,
+          marqueePreview.entityIds,
+          marqueeBox.additive
+        );
+        onSelectEntities(nextIds, marqueeBox.additive ? selectedPoints : []);
+      } else if (marqueeBox.target === 'MIRROR') {
+        setMirrorSourceIds((prev) =>
+          mergeBoxSelection(prev, marqueePreview.entityIds, marqueeBox.additive)
+        );
+      } else if (marqueeBox.target === 'ARRAY') {
+        setArraySourceIds((prev) => {
+          const next = mergeBoxSelection(prev, marqueePreview.entityIds, marqueeBox.additive);
+          if (prev.length === 0 && next.length > 0) {
+            const suggested = suggestArraySpacing(doc, next);
+            setArrayColSpacingInput(String(suggested.colSpacing));
+            setArrayRowSpacingInput(String(suggested.rowSpacing));
+          }
+          return next;
+        });
+      }
+    } else if (marqueeBox.target === 'SELECT' && !marqueeBox.additive) {
+      // Plain click on empty canvas space clears selection; if outside edited group bounds, also exit edit mode
+      onSelectEntities([], []);
+      if (editingGroupId) {
+        const bounds = computeGroupBounds(doc, editingGroupId);
+        const margin = 16 / Math.max(camera.scale, 0.1);
+        const pt = marqueeBox.startWorld;
+        const insideEditedGroup =
+          bounds !== null &&
+          pt.x >= bounds.minX - margin &&
+          pt.x <= bounds.maxX + margin &&
+          pt.y >= bounds.minY - margin &&
+          pt.y <= bounds.maxY + margin;
+        if (!insideEditedGroup) {
+          onExitGroupEdit();
+        }
+      }
+    }
+    setMarqueeBox(null);
+  }, [
+    camera.scale,
+    doc,
+    editingGroupId,
+    marqueeBox,
+    marqueePreview,
+    onExitGroupEdit,
+    onSelectEntities,
+    selectedEntities,
+    selectedPoints,
+  ]);
+
+  const commitMarqueeRef = useRef(commitMarquee);
+  commitMarqueeRef.current = commitMarquee;
+
+  // Commit marquee reliably even if mouse is released outside canvas bounds
+  useEffect(() => {
+    if (!marqueeBox) return;
+    const onWinMouseUp = () => {
+      commitMarqueeRef.current();
+    };
+    window.addEventListener('mouseup', onWinMouseUp);
+    return () => window.removeEventListener('mouseup', onWinMouseUp);
+  }, [Boolean(marqueeBox)]);
+
   useEffect(() => {
     setManualRotatePivot(null);
+    setMirrorSourceIds([]);
+    setMirrorAxisId(null);
+    setHoveredMirrorAxisId(null);
+    setArraySourceIds([]);
+    setMarqueeBox(null);
   }, [doc.id]);
 
   // Reset in-progress draft when tool changes
@@ -426,19 +679,138 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
     setRotateDrag(null);
     setRotatePickingPivot(false);
     setRotateHoveredPresetDeg(null);
+    setHoveredMirrorAxisId(null);
+    setMarqueeBox(null);
     if (tool === 'ROTATE') {
       setRotateScope(selectedEntities.length > 0 ? 'SELECTED' : 'ALL');
       setRotatePreviewVisible(true);
     } else {
       setManualRotatePivot(null);
     }
+    if (tool === 'MIRROR') {
+      const validSel = selectedEntities.filter((id) => Boolean(doc.entities[id]));
+      const selConstructionLines = validSel.filter(
+        (id) => doc.entities[id]?.type === 'LINE' && Boolean(doc.entities[id]?.construction)
+      );
+      const selSolid = validSel.filter((id) => !selConstructionLines.includes(id));
+
+      let initSources: EntityId[] = [];
+      let initAxis: EntityId | null = null;
+
+      if (selSolid.length > 0) {
+        initSources = selSolid;
+        if (selConstructionLines.length >= 1) {
+          initAxis = selConstructionLines[0];
+        }
+      } else if (validSel.length > 0) {
+        // Only construction line(s) selected: treat first as axis if single, else as sources
+        if (selConstructionLines.length === 1 && validSel.length === 1) {
+          initAxis = selConstructionLines[0];
+        } else {
+          initSources = validSel;
+        }
+      }
+
+      // If no axis picked yet and the sketch has exactly one construction line, pre-select it
+      if (!initAxis) {
+        const allConstructionLines = Object.values(doc.entities).filter(
+          (e) => e.type === 'LINE' && Boolean(e.construction) && !initSources.includes(e.id)
+        );
+        if (allConstructionLines.length === 1) {
+          initAxis = allConstructionLines[0].id;
+        }
+      }
+
+      setMirrorSourceIds(initSources);
+      setMirrorAxisId(initAxis);
+      setMirrorPickStep(initSources.length > 0 && !initAxis ? 'AXIS' : 'ENTITIES');
+    } else {
+      setMirrorSourceIds([]);
+      setMirrorAxisId(null);
+    }
+
+    if (tool === 'ARRAY') {
+      const validSel = selectedEntities.filter((id) => Boolean(doc.entities[id]));
+      setArraySourceIds(validSel);
+      if (validSel.length > 0) {
+        const suggested = suggestArraySpacing(doc, validSel);
+        setArrayColSpacingInput(String(suggested.colSpacing));
+        setArrayRowSpacingInput(String(suggested.rowSpacing));
+      }
+    } else {
+      setArraySourceIds([]);
+    }
   }, [tool]);
+
+  // Enter executes Mirror when ready; Escape clears Mirror selections before exiting
+  useEffect(() => {
+    if (tool !== 'MIRROR') return;
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'Enter' && validMirrorSourceIds.length > 0 && validMirrorAxisId) {
+        e.preventDefault();
+        onMirrorEntities({
+          entityIds: validMirrorSourceIds,
+          axisLineId: validMirrorAxisId,
+          createSymmetryConstraints: mirrorParametric,
+        });
+        setMirrorSourceIds([]);
+        setMirrorPickStep('ENTITIES');
+      } else if (e.key === 'Escape' && (validMirrorAxisId || validMirrorSourceIds.length > 0)) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (validMirrorAxisId) {
+          setMirrorAxisId(null);
+        } else {
+          setMirrorSourceIds([]);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [mirrorParametric, onMirrorEntities, tool, validMirrorAxisId, validMirrorSourceIds]);
+
+  // Enter executes Rectangular Matrix Array when valid; Escape clears source selection before exiting
+  useEffect(() => {
+    if (tool !== 'ARRAY') return;
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'Enter' && arrayValidation.ok) {
+        e.preventDefault();
+        onApplyRectangularArray({
+          entityIds: arrayValidation.validEntityIds,
+          rows: parsedArrayParams.rows,
+          cols: parsedArrayParams.cols,
+          rowSpacing: parsedArrayParams.rowSpacing,
+          colSpacing: parsedArrayParams.colSpacing,
+          createConstraints: arrayParametric,
+        });
+      } else if (e.key === 'Escape' && validArraySourceIds.length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        setArraySourceIds([]);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [
+    arrayParametric,
+    arrayValidation,
+    onApplyRectangularArray,
+    parsedArrayParams,
+    tool,
+    validArraySourceIds.length,
+  ]);
 
   // Escape cancels active drawing chain first; if no draft is active, returns to SELECT tool
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (rotateDrag || rotatePickingPivot) {
+        if (marqueeBox) {
+          setMarqueeBox(null);
+        } else if (rotateDrag || rotatePickingPivot) {
           setRotateDrag(null);
           setRotatePickingPivot(false);
         } else if (lineStart || rectStart || circleCenter || arcDraft || inlineDim) {
@@ -449,12 +821,27 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
           setInlineDim(null);
         } else if (tool !== 'SELECT') {
           onExitToSelect?.();
+        } else if (editingGroupId) {
+          onExitGroupEdit();
         }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [arcDraft, circleCenter, inlineDim, lineStart, onExitToSelect, rectStart, rotateDrag, rotatePickingPivot, tool]);
+  }, [
+    arcDraft,
+    circleCenter,
+    editingGroupId,
+    inlineDim,
+    lineStart,
+    marqueeBox,
+    onExitGroupEdit,
+    onExitToSelect,
+    rectStart,
+    rotateDrag,
+    rotatePickingPivot,
+    tool,
+  ]);
 
   // Measure container via ResizeObserver
   useEffect(() => {
@@ -517,10 +904,11 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       if (!snapEnabled) return { x: rawWorld.x, y: rawWorld.y, kind: 'NONE' };
       const snapTolWorld = 11 / camera.scale;
 
-      // 1. Existing vertices / centers
+      // 1. Existing visible vertices / centers (visible locked vertices remain snappable for drafting reference)
       let bestDist = snapTolWorld;
       let bestPt: SnapResult | null = null;
       for (const pt of Object.values(doc.points)) {
+        if (!isPointVisible(doc, pt.id)) continue;
         const d = dist(rawWorld, pt);
         if (d < bestDist) {
           bestDist = d;
@@ -529,8 +917,9 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       }
       if (bestPt) return bestPt;
 
-      // 2. Line midpoints
+      // 2. Visible line midpoints
       for (const e of Object.values(doc.entities)) {
+        if (!isEntityVisible(doc, e)) continue;
         if (e.type === 'LINE') {
           const a = doc.points[e.p1];
           const b = doc.points[e.p2];
@@ -552,7 +941,7 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
 
       return { x: rawWorld.x, y: rawWorld.y, kind: 'NONE' };
     },
-    [camera.scale, doc.entities, doc.points, snapEnabled]
+    [camera.scale, doc, snapEnabled]
   );
 
   // Hit-test constraint markers, dimension boxes, points, and entities under screen position
@@ -590,6 +979,7 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       let hitPt: PointId | null = null;
       let bestPtDist = ptTol;
       for (const p of Object.values(doc.points)) {
+        if (!isPointVisible(doc, p.id)) continue;
         const d = dist(w, p);
         if (d < bestPtDist) {
           bestPtDist = d;
@@ -601,6 +991,7 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       let hitEnt: EntityId | null = null;
       let bestEntDist = entTol;
       for (const e of Object.values(doc.entities)) {
+        if (!isEntityVisible(doc, e)) continue;
         let d = Infinity;
         if (e.type === 'LINE') {
           const a = doc.points[e.p1];
@@ -635,7 +1026,7 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
 
       return { pointId: hitPt, entityId: hitEnt, dimId: null, markerBox: null };
     },
-    [camera.scale, doc.entities, doc.points, screenToWorld]
+    [camera.scale, doc, screenToWorld]
   );
 
   // Render entire CAD scene onto HiDPI Canvas
@@ -749,6 +1140,136 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
     const diagnosticEntSet = new Set<EntityId>(diagnosticEntityIds);
     const diagnosticPtSet = new Set<PointId>(diagnosticPointIds);
     const selectedSet = new Set<EntityId>(selectedEntities);
+    const allGroups = getDocumentGroups(doc);
+    const activeEditGroup = editingGroupId ? doc.groups?.[editingGroupId] ?? null : null;
+    const editingGroupMemberSet = activeEditGroup ? new Set<EntityId>(activeEditGroup.entityIds) : null;
+    const hoveredGroup =
+      hoveredEntityId && tool === 'SELECT' ? findGroupForEntity(doc, hoveredEntityId) : null;
+    const hoveredGroupMemberSet =
+      hoveredGroup && hoveredGroup.id !== editingGroupId
+        ? new Set<EntityId>(hoveredGroup.entityIds)
+        : null;
+
+    // 2.5 Draw Entity Group Bounding Frames & Unit Badges
+    if (allGroups.length > 0) {
+      for (const grp of allGroups) {
+        if (!grp.entityIds.some((id) => isEntityVisible(doc, id))) continue;
+        const bounds = computeGroupBounds(doc, grp.id);
+        if (!bounds) continue;
+        const tl = worldToScreen(bounds.minX, bounds.maxY);
+        const br = worldToScreen(bounds.maxX, bounds.minY);
+        const pad = 11;
+        const rx = tl.x - pad;
+        const ry = tl.y - pad;
+        const rw = Math.max(16, br.x - tl.x + pad * 2);
+        const rh = Math.max(16, br.y - tl.y + pad * 2);
+
+        const isEditingGrp = editingGroupId === grp.id;
+        const isArrayGrp = Boolean(grp.arrayMeta);
+        const isGroupSelected = grp.entityIds.some((id) => selectedSet.has(id));
+        const isGroupHovered = hoveredGroup?.id === grp.id;
+        const isDimmedByOtherEdit = Boolean(editingGroupMemberSet && !isEditingGrp);
+
+        ctx.save();
+        if (isDimmedByOtherEdit) ctx.globalAlpha = 0.25;
+
+        if (isEditingGrp) {
+          ctx.fillStyle = 'rgba(79, 70, 229, 0.045)';
+          ctx.fillRect(rx, ry, rw, rh);
+          ctx.strokeStyle = '#4F46E5';
+          ctx.lineWidth = 1.8;
+          ctx.setLineDash([6, 4]);
+          ctx.strokeRect(rx + 0.5, ry + 0.5, rw, rh);
+          ctx.setLineDash([]);
+        } else if (isGroupSelected) {
+          ctx.fillStyle = isArrayGrp ? 'rgba(2, 132, 199, 0.055)' : 'rgba(13, 148, 136, 0.05)';
+          ctx.fillRect(rx, ry, rw, rh);
+          ctx.strokeStyle = isArrayGrp ? '#0284C7' : '#0D9488';
+          ctx.lineWidth = 1.4;
+          ctx.setLineDash([5, 4]);
+          ctx.strokeRect(rx + 0.5, ry + 0.5, rw, rh);
+          ctx.setLineDash([]);
+
+          // Crisp corner brackets to indicate logical unit lock
+          const arm = 7;
+          ctx.strokeStyle = isArrayGrp ? '#0369A1' : '#0F766E';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(rx, ry + arm);
+          ctx.lineTo(rx, ry);
+          ctx.lineTo(rx + arm, ry);
+          ctx.moveTo(rx + rw - arm, ry);
+          ctx.lineTo(rx + rw, ry);
+          ctx.lineTo(rx + rw, ry + arm);
+          ctx.moveTo(rx + rw, ry + rh - arm);
+          ctx.lineTo(rx + rw, ry + rh);
+          ctx.lineTo(rx + rw - arm, ry + rh);
+          ctx.moveTo(rx + arm, ry + rh);
+          ctx.lineTo(rx, ry + rh);
+          ctx.lineTo(rx, ry + rh - arm);
+          ctx.stroke();
+        } else if (isGroupHovered) {
+          ctx.fillStyle = isArrayGrp ? 'rgba(2, 132, 199, 0.035)' : 'rgba(13, 148, 136, 0.03)';
+          ctx.fillRect(rx, ry, rw, rh);
+          ctx.strokeStyle = isArrayGrp ? 'rgba(2, 132, 199, 0.65)' : 'rgba(13, 148, 136, 0.65)';
+          ctx.lineWidth = 1.25;
+          ctx.setLineDash([4, 4]);
+          ctx.strokeRect(rx + 0.5, ry + 0.5, rw, rh);
+          ctx.setLineDash([]);
+        } else {
+          ctx.strokeStyle = isArrayGrp ? 'rgba(3, 105, 161, 0.34)' : 'rgba(15, 118, 110, 0.28)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([4, 4]);
+          ctx.strokeRect(rx + 0.5, ry + 0.5, rw, rh);
+          ctx.setLineDash([]);
+        }
+
+        // Group badge anchored cleanly above the top-left corner of the frame
+        const prefix = isArrayGrp ? '⊞ ' : '';
+        const badgeText = isEditingGrp
+          ? `编辑中 · ${prefix}${grp.name} (${grp.entityIds.length})`
+          : isGroupSelected
+            ? `${prefix}${grp.name} (${grp.entityIds.length}) · 双击编辑`
+            : `${prefix}${grp.name} (${grp.entityIds.length})`;
+        ctx.font = '600 10px "IBM Plex Sans", system-ui, sans-serif';
+        const tw = ctx.measureText(badgeText).width + 10;
+        const th = 17;
+        const bx = Math.min(Math.max(rx, 8), Math.max(8, size.width - tw - 8));
+        const by = ry - th - 3 >= 48 ? ry - th - 3 : Math.min(ry + 4, size.height - th - 48);
+
+        ctx.fillStyle = isEditingGrp
+          ? '#4F46E5'
+          : isGroupSelected
+            ? isArrayGrp
+              ? '#0369A1'
+              : '#0F766E'
+            : isGroupHovered
+              ? isArrayGrp
+                ? 'rgba(240, 249, 255, 0.96)'
+                : 'rgba(240, 253, 250, 0.96)'
+              : 'rgba(248, 250, 252, 0.9)';
+        ctx.strokeStyle = isEditingGrp
+          ? '#4F46E5'
+          : isGroupSelected
+            ? isArrayGrp
+              ? '#0369A1'
+              : '#0F766E'
+            : isArrayGrp
+              ? 'rgba(2, 132, 199, 0.48)'
+              : 'rgba(13, 148, 136, 0.45)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(bx, by, tw, th, 3.5);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = isEditingGrp || isGroupSelected ? '#FFFFFF' : isArrayGrp ? '#0369A1' : '#0F766E';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(badgeText, bx + 5, by + th / 2 + 0.5);
+        ctx.restore();
+      }
+    }
 
     // Helper to draw a compact DOF count micro-badge when DOF View is active
     const drawDofTag = (x: number, y: number, remaining: number, level: DofLevel) => {
@@ -773,24 +1294,40 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       ctx.restore();
     };
 
-    // 3. Draw CAD Entities
+    // 3. Draw CAD Entities (respecting Layer visibility, colors, line styles, and lock dimming)
     for (const e of Object.values(doc.entities)) {
+      if (!isEntityVisible(doc, e)) continue;
+      const entLayer = getEntityLayer(doc, e);
+      const isLayerLocked = entLayer.locked;
       const isSelected = selectedSet.has(e.id) || chamferFirstLine === e.id;
       const isConflict = conflictSet.has(e.id);
       const isConstraintHovered = hoveredConstraintEnts.has(e.id);
-      const isHovered = hoveredEntityId === e.id;
+      const isHovered =
+        hoveredEntityId === e.id || Boolean(hoveredGroupMemberSet?.has(e.id));
       const isFully = solveResult.entityStatus[e.id] === 'FULLY';
       const dofInfo = solveResult.entityDof[e.id];
       const dofPal = dofInfo ? DOF_PALETTE[dofInfo.level] : DOF_PALETTE.HIGH;
 
       const isFilterMatch = filterState.isActive && filterState.matchingEntityIds.has(e.id);
-      const isDimmedByFilter = filterState.isActive && !isFilterMatch && !isSelected && !isConflict;
+      const isDimmedByGroupEdit =
+        Boolean(editingGroupMemberSet && !editingGroupMemberSet.has(e.id)) &&
+        !isSelected &&
+        !isConflict;
+      const isDimmedByFilter =
+        (filterState.isActive && !isFilterMatch && !isSelected && !isConflict) ||
+        isDimmedByGroupEdit;
       const isDiagnostic = !filterState.isActive && diagnosticEntSet.has(e.id);
 
-      let strokeColor = dofViewEnabled ? dofPal.stroke : isFully ? '#0F172A' : '#2563EB';
-      let lineWidth = dofViewEnabled ? 2.5 : 2.0;
+      let strokeColor = dofViewEnabled
+        ? dofPal.stroke
+        : entLayer.id !== DEFAULT_LAYER_ID
+          ? entLayer.color
+          : isFully
+            ? '#0F172A'
+            : '#2563EB';
+      let lineWidth = dofViewEnabled ? 2.5 : entLayer.lineWidth;
 
-      if (e.construction && !dofViewEnabled) {
+      if (e.construction && !dofViewEnabled && entLayer.id === DEFAULT_LAYER_ID) {
         strokeColor = '#64748B';
         lineWidth = 1.2;
       } else if (e.construction && dofViewEnabled) {
@@ -809,8 +1346,8 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
         lineWidth = 1.5;
       }
       if (isHovered || isConstraintHovered) {
-        if (!dofViewEnabled) strokeColor = '#0284C7';
-        lineWidth = 3.0;
+        if (!dofViewEnabled && !isLayerLocked) strokeColor = '#0284C7';
+        lineWidth = isLayerLocked ? lineWidth : 3.0;
       }
       if (isSelected) {
         if (!dofViewEnabled) strokeColor = '#EA580C';
@@ -887,12 +1424,19 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       }
 
       ctx.save();
-      if (isDimmedByFilter) ctx.globalAlpha = 0.24;
+      if (isDimmedByFilter) {
+        ctx.globalAlpha = 0.24;
+      } else if (isLayerLocked && !isSelected && !isConflict) {
+        ctx.globalAlpha = 0.72;
+      }
       ctx.strokeStyle = strokeColor;
       ctx.lineWidth = lineWidth;
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
-      if (e.construction) {
+      const layerDash = LAYER_LINE_STYLE_META[entLayer.lineStyle].dash;
+      if (layerDash.length > 0) {
+        ctx.setLineDash(layerDash);
+      } else if (e.construction) {
         ctx.setLineDash([7, 4, 2, 4]);
       }
 
@@ -1159,6 +1703,22 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
             ctx.lineTo(cx + 4, cy + 1.8);
             ctx.stroke();
             break;
+          case 'SYMMETRIC':
+            ctx.beginPath();
+            ctx.moveTo(cx, cy - 4.6);
+            ctx.lineTo(cx, cy + 4.6);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(cx - 1.7, cy - 2.6);
+            ctx.lineTo(cx - 4.8, cy);
+            ctx.lineTo(cx - 1.7, cy + 2.6);
+            ctx.closePath();
+            ctx.moveTo(cx + 1.7, cy - 2.6);
+            ctx.lineTo(cx + 4.8, cy);
+            ctx.lineTo(cx + 1.7, cy + 2.6);
+            ctx.closePath();
+            ctx.stroke();
+            break;
           case 'COINCIDENT':
             ctx.beginPath();
             ctx.arc(cx, cy, 3.8, 0, Math.PI * 2);
@@ -1166,6 +1726,13 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
             ctx.beginPath();
             ctx.arc(cx, cy, 1.5, 0, Math.PI * 2);
             ctx.fill();
+            break;
+          case 'OFFSET':
+            // Crisp 2x2 matrix array offset glyph
+            ctx.fillRect(cx - 4, cy - 4, 3, 3);
+            ctx.fillRect(cx + 1, cy - 4, 3, 3);
+            ctx.fillRect(cx - 4, cy + 1, 3, 3);
+            ctx.fillRect(cx + 1, cy + 1, 3, 3);
             break;
           case 'FIXED':
             // Crisp datum anchor symbol
@@ -1336,6 +1903,7 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       for (const c of Object.values(doc.constraints)) {
         const meta = CONSTRAINT_META[c.type];
         if (!meta.isDimensional || c.value === undefined) continue;
+        if (!isConstraintVisibleByLayers(doc, c)) continue;
         if (!isConstraintVisibleUnderFilter(c, constraintFilter)) continue;
         const isHi = hoveredConstraintId === c.id;
         const dimColor = filterIsDimensional ? '#7C3AED' : isHi ? '#D97706' : '#64748B';
@@ -1618,6 +2186,7 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
     }
 
     for (const p of Object.values(doc.points)) {
+      if (!isPointVisible(doc, p.id)) continue;
       const s = worldToScreen(p.x, p.y);
       const isPtSel = selPtSet.has(p.id);
       const isPtHov = hoveredPointId === p.id;
@@ -2211,11 +2780,393 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       ctx.restore();
     }
 
+    // Mirror tool overlay: source highlights, highlighted construction symmetry axis & live dashed mirror ghost preview
+    if (tool === 'MIRROR') {
+      ctx.save();
+
+      // 1. Highlight selected source entities with an indigo halo
+      if (validMirrorSourceIds.length > 0) {
+        ctx.strokeStyle = 'rgba(79, 70, 229, 0.24)';
+        ctx.lineWidth = 6.5;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.setLineDash([]);
+        for (const eid of validMirrorSourceIds) {
+          const ent = doc.entities[eid];
+          if (!ent) continue;
+          ctx.beginPath();
+          if (ent.type === 'LINE') {
+            const a = doc.points[ent.p1];
+            const b = doc.points[ent.p2];
+            if (!a || !b) continue;
+            const sa = worldToScreen(a.x, a.y);
+            const sb = worldToScreen(b.x, b.y);
+            ctx.moveTo(sa.x, sa.y);
+            ctx.lineTo(sb.x, sb.y);
+          } else if (ent.type === 'CIRCLE') {
+            const c = doc.points[ent.center];
+            if (!c) continue;
+            const sc = worldToScreen(c.x, c.y);
+            ctx.arc(sc.x, sc.y, ent.radius * camera.scale, 0, Math.PI * 2);
+          } else {
+            const c = doc.points[ent.center];
+            const p1 = doc.points[ent.p1];
+            const p2 = doc.points[ent.p2];
+            if (!c || !p1 || !p2) continue;
+            const sc = worldToScreen(c.x, c.y);
+            const a1 = Math.atan2(-(p1.y - c.y), p1.x - c.x);
+            const a2 = Math.atan2(-(p2.y - c.y), p2.x - c.x);
+            ctx.arc(sc.x, sc.y, ent.radius * camera.scale, a1, a2, ent.ccw);
+          }
+          ctx.stroke();
+        }
+      }
+
+      // 2. Highlight symmetry axis (locked or hovered candidate) + extended centerline rays
+      const axisEnt = previewMirrorAxisId ? doc.entities[previewMirrorAxisId] : null;
+      if (axisEnt && axisEnt.type === 'LINE') {
+        const a1 = doc.points[axisEnt.p1];
+        const a2 = doc.points[axisEnt.p2];
+        if (a1 && a2 && dist(a1, a2) > 1e-6) {
+          const isLocked = previewMirrorAxisId === validMirrorAxisId;
+          const sa1 = worldToScreen(a1.x, a1.y);
+          const sa2 = worldToScreen(a2.x, a2.y);
+          const sdx = sa2.x - sa1.x;
+          const sdy = sa2.y - sa1.y;
+          const sLen = Math.hypot(sdx, sdy) || 1;
+          const ux = sdx / sLen;
+          const uy = sdy / sLen;
+          const extendPx = Math.max(size.width, size.height) * 1.4;
+
+          // Infinite extended centerline guide
+          ctx.strokeStyle = isLocked ? 'rgba(124, 58, 237, 0.36)' : 'rgba(124, 58, 237, 0.22)';
+          ctx.lineWidth = 1.4;
+          ctx.setLineDash([10, 5, 2, 5]);
+          ctx.beginPath();
+          ctx.moveTo(sa1.x - ux * extendPx, sa1.y - uy * extendPx);
+          ctx.lineTo(sa2.x + ux * extendPx, sa2.y + uy * extendPx);
+          ctx.stroke();
+
+          // Highlighted axis segment
+          ctx.strokeStyle = isLocked ? '#7C3AED' : 'rgba(124, 58, 237, 0.72)';
+          ctx.lineWidth = isLocked ? 2.8 : 2.2;
+          ctx.setLineDash([8, 4, 2, 4]);
+          ctx.beginPath();
+          ctx.moveTo(sa1.x, sa1.y);
+          ctx.lineTo(sa2.x, sa2.y);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          // Axis label tag
+          const mx = (sa1.x + sa2.x) / 2;
+          const my = (sa1.y + sa2.y) / 2;
+          const axisTag = isLocked ? `对称轴 ${axisEnt.id}` : `候选对称轴 ${axisEnt.id}`;
+          ctx.font = '600 10.5px "IBM Plex Sans", system-ui, sans-serif';
+          const tw = ctx.measureText(axisTag).width + 12;
+          const th = 19;
+          const bx = Math.min(Math.max(mx + 10, 10), Math.max(10, size.width - tw - 10));
+          const by = Math.min(Math.max(my - th / 2, 54), Math.max(54, size.height - th - 64));
+
+          ctx.fillStyle = isLocked ? '#7C3AED' : 'rgba(245, 243, 255, 0.95)';
+          ctx.strokeStyle = '#7C3AED';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.roundRect(bx, by, tw, th, 4);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = isLocked ? '#FFFFFF' : '#6D28D9';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(axisTag, bx + 6, by + th / 2 + 0.5);
+
+          // 3. Real-time translucent dashed ghost preview of mirrored geometry
+          if (validMirrorSourceIds.length > 0) {
+            const strokeMirrorGhost = (strokeStyle: string, lineWidth: number, dash: number[]) => {
+              ctx.strokeStyle = strokeStyle;
+              ctx.lineWidth = lineWidth;
+              ctx.lineCap = 'round';
+              ctx.lineJoin = 'round';
+              ctx.setLineDash(dash);
+
+              for (const eid of validMirrorSourceIds) {
+                if (eid === axisEnt.id) continue;
+                const ent = doc.entities[eid];
+                if (!ent) continue;
+                ctx.beginPath();
+                if (ent.type === 'LINE') {
+                  const p1 = doc.points[ent.p1];
+                  const p2 = doc.points[ent.p2];
+                  if (!p1 || !p2) continue;
+                  const r1 = reflectPointAcrossLine(p1, a1, a2);
+                  const r2 = reflectPointAcrossLine(p2, a1, a2);
+                  const sr1 = worldToScreen(r1.x, r1.y);
+                  const sr2 = worldToScreen(r2.x, r2.y);
+                  ctx.moveTo(sr1.x, sr1.y);
+                  ctx.lineTo(sr2.x, sr2.y);
+                } else if (ent.type === 'CIRCLE') {
+                  const c = doc.points[ent.center];
+                  if (!c) continue;
+                  const rc = reflectPointAcrossLine(c, a1, a2);
+                  const src = worldToScreen(rc.x, rc.y);
+                  ctx.arc(src.x, src.y, ent.radius * camera.scale, 0, Math.PI * 2);
+                } else {
+                  const c = doc.points[ent.center];
+                  const p1 = doc.points[ent.p1];
+                  const p2 = doc.points[ent.p2];
+                  if (!c || !p1 || !p2) continue;
+                  const rc = reflectPointAcrossLine(c, a1, a2);
+                  const rp1 = reflectPointAcrossLine(p1, a1, a2);
+                  const rp2 = reflectPointAcrossLine(p2, a1, a2);
+                  const src = worldToScreen(rc.x, rc.y);
+                  const ang1 = Math.atan2(-(rp1.y - rc.y), rp1.x - rc.x);
+                  const ang2 = Math.atan2(-(rp2.y - rc.y), rp2.x - rc.x);
+                  // Reflection flips arc winding order
+                  ctx.arc(src.x, src.y, ent.radius * camera.scale, ang1, ang2, !ent.ccw);
+                }
+                ctx.stroke();
+              }
+            };
+
+            strokeMirrorGhost(
+              isLocked ? 'rgba(124, 58, 237, 0.17)' : 'rgba(124, 58, 237, 0.10)',
+              6,
+              []
+            );
+            strokeMirrorGhost(
+              isLocked ? 'rgba(124, 58, 237, 0.92)' : 'rgba(124, 58, 237, 0.65)',
+              2.2,
+              [7, 4]
+            );
+            ctx.setLineDash([]);
+          }
+        }
+      }
+
+      ctx.restore();
+    }
+
+    // Rectangular Matrix Array Tool: source highlight + real-time translucent matrix ghost preview & ΔX/ΔY pitch guides
+    if (tool === 'ARRAY' && validArraySourceIds.length > 0) {
+      ctx.save();
+
+      // 1. Highlight selected (0, 0) source entities
+      const strokeEntitiesAtOffset = (
+        dx: number,
+        dy: number,
+        strokeStyle: string,
+        lineWidth: number,
+        dash: number[]
+      ) => {
+        ctx.strokeStyle = strokeStyle;
+        ctx.lineWidth = lineWidth;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.setLineDash(dash);
+
+        for (const eid of validArraySourceIds) {
+          const ent = doc.entities[eid];
+          if (!ent) continue;
+          ctx.beginPath();
+          if (ent.type === 'LINE') {
+            const p1 = doc.points[ent.p1];
+            const p2 = doc.points[ent.p2];
+            if (!p1 || !p2) continue;
+            const s1 = worldToScreen(p1.x + dx, p1.y + dy);
+            const s2 = worldToScreen(p2.x + dx, p2.y + dy);
+            ctx.moveTo(s1.x, s1.y);
+            ctx.lineTo(s2.x, s2.y);
+          } else if (ent.type === 'CIRCLE') {
+            const c = doc.points[ent.center];
+            if (!c) continue;
+            const sc = worldToScreen(c.x + dx, c.y + dy);
+            ctx.arc(sc.x, sc.y, ent.radius * camera.scale, 0, Math.PI * 2);
+          } else {
+            const c = doc.points[ent.center];
+            const p1 = doc.points[ent.p1];
+            const p2 = doc.points[ent.p2];
+            if (!c || !p1 || !p2) continue;
+            const sc = worldToScreen(c.x + dx, c.y + dy);
+            const a1 = Math.atan2(-(p1.y - c.y), p1.x - c.x);
+            const a2 = Math.atan2(-(p2.y - c.y), p2.x - c.x);
+            ctx.arc(sc.x, sc.y, ent.radius * camera.scale, a1, a2, ent.ccw);
+          }
+          ctx.stroke();
+        }
+      };
+
+      strokeEntitiesAtOffset(0, 0, 'rgba(2, 132, 199, 0.24)', 7, []);
+      strokeEntitiesAtOffset(0, 0, '#0284C7', 2.4, []);
+
+      // 2. Render live cloned cells for (row, col) != (0, 0)
+      if (arrayValidation.ok) {
+        const { rows, cols, colSpacing, rowSpacing } = parsedArrayParams;
+        for (let r = 0; r < rows; r++) {
+          for (let c = 0; c < cols; c++) {
+            if (r === 0 && c === 0) continue;
+            const dx = c * colSpacing;
+            const dy = r * rowSpacing;
+            strokeEntitiesAtOffset(dx, dy, 'rgba(2, 132, 199, 0.14)', 5.5, []);
+            strokeEntitiesAtOffset(dx, dy, 'rgba(2, 132, 199, 0.88)', 2, [6, 4]);
+          }
+        }
+        ctx.setLineDash([]);
+
+        // 3. Draw ΔX and ΔY pitch guide arrows from source bounds center
+        const srcBounds = computeEntitiesBounds(doc, validArraySourceIds);
+        if (srcBounds) {
+          const cx0 = (srcBounds.minX + srcBounds.maxX) * 0.5;
+          const cy0 = (srcBounds.minY + srcBounds.maxY) * 0.5;
+          const s0 = worldToScreen(cx0, cy0);
+
+          const drawPitchGuide = (
+            targetWorldX: number,
+            targetWorldY: number,
+            label: string
+          ) => {
+            const st = worldToScreen(targetWorldX, targetWorldY);
+            const distPx = Math.hypot(st.x - s0.x, st.y - s0.y);
+            if (distPx < 14) return;
+
+            ctx.strokeStyle = 'rgba(3, 105, 161, 0.78)';
+            ctx.fillStyle = '#0369A1';
+            ctx.lineWidth = 1.4;
+            ctx.setLineDash([4, 3]);
+            ctx.beginPath();
+            ctx.moveTo(s0.x, s0.y);
+            ctx.lineTo(st.x, st.y);
+            ctx.stroke();
+            ctx.setLineDash([]);
+
+            // Arrowhead at target end
+            const ang = Math.atan2(st.y - s0.y, st.x - s0.x);
+            const hl = 7;
+            ctx.beginPath();
+            ctx.moveTo(st.x, st.y);
+            ctx.lineTo(st.x - hl * Math.cos(ang - 0.42), st.y - hl * Math.sin(ang - 0.42));
+            ctx.lineTo(st.x - hl * Math.cos(ang + 0.42), st.y - hl * Math.sin(ang + 0.42));
+            ctx.closePath();
+            ctx.fill();
+
+            // Compact midpoint label
+            const mx = (s0.x + st.x) * 0.5;
+            const my = (s0.y + st.y) * 0.5;
+            ctx.font = '600 10px "IBM Plex Mono", monospace';
+            const tw = ctx.measureText(label).width + 8;
+            const th = 16;
+            ctx.fillStyle = 'rgba(240, 249, 255, 0.94)';
+            ctx.strokeStyle = 'rgba(2, 132, 199, 0.55)';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.roundRect(mx - tw / 2, my - th / 2, tw, th, 3.5);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = '#0369A1';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(label, mx, my + 0.5);
+          };
+
+          if (cols > 1) {
+            drawPitchGuide(cx0 + colSpacing, cy0, `ΔX ${colSpacing}mm`);
+          }
+          if (rows > 1) {
+            drawPitchGuide(cx0, cy0 + rowSpacing, `ΔY ${rowSpacing}mm`);
+          }
+        }
+      }
+
+      ctx.restore();
+    }
+
+    // Marquee (box) selection overlay: live candidate entity halos + Window (blue solid) / Crossing (emerald dashed) rectangle
+    if (marqueeBox && marqueeBox.active && marqueePreview) {
+      ctx.save();
+      const isCrossing = marqueePreview.mode === 'CROSSING';
+      const strokeColor = isCrossing ? '#059669' : '#2563EB';
+      const fillColor = isCrossing ? 'rgba(16, 185, 129, 0.11)' : 'rgba(37, 99, 235, 0.10)';
+      const haloColor = isCrossing ? 'rgba(16, 185, 129, 0.28)' : 'rgba(37, 99, 235, 0.26)';
+
+      // 1. Live candidate highlight halo around matched entities before mouse release
+      if (marqueePreview.entityIds.length > 0) {
+        ctx.strokeStyle = haloColor;
+        ctx.lineWidth = 6.5;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.setLineDash([]);
+        for (const eid of marqueePreview.entityIds) {
+          const ent = doc.entities[eid];
+          if (!ent) continue;
+          ctx.beginPath();
+          if (ent.type === 'LINE') {
+            const p1 = doc.points[ent.p1];
+            const p2 = doc.points[ent.p2];
+            if (!p1 || !p2) continue;
+            const s1 = worldToScreen(p1.x, p1.y);
+            const s2 = worldToScreen(p2.x, p2.y);
+            ctx.moveTo(s1.x, s1.y);
+            ctx.lineTo(s2.x, s2.y);
+          } else if (ent.type === 'CIRCLE') {
+            const c = doc.points[ent.center];
+            if (!c) continue;
+            const sc = worldToScreen(c.x, c.y);
+            ctx.arc(sc.x, sc.y, ent.radius * camera.scale, 0, Math.PI * 2);
+          } else {
+            const c = doc.points[ent.center];
+            const p1 = doc.points[ent.p1];
+            const p2 = doc.points[ent.p2];
+            if (!c || !p1 || !p2) continue;
+            const sc = worldToScreen(c.x, c.y);
+            const a1 = Math.atan2(-(p1.y - c.y), p1.x - c.x);
+            const a2 = Math.atan2(-(p2.y - c.y), p2.x - c.x);
+            ctx.arc(sc.x, sc.y, ent.radius * camera.scale, a1, a2, ent.ccw);
+          }
+          ctx.stroke();
+        }
+      }
+
+      // 2. Selection rectangle in screen space
+      const rx = Math.min(marqueeBox.startScreen.x, marqueeBox.currentScreen.x);
+      const ry = Math.min(marqueeBox.startScreen.y, marqueeBox.currentScreen.y);
+      const rw = Math.abs(marqueeBox.currentScreen.x - marqueeBox.startScreen.x);
+      const rh = Math.abs(marqueeBox.currentScreen.y - marqueeBox.startScreen.y);
+
+      ctx.fillStyle = fillColor;
+      ctx.fillRect(rx, ry, rw, rh);
+
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash(isCrossing ? [6, 4] : []);
+      ctx.strokeRect(rx + 0.5, ry + 0.5, rw, rh);
+      ctx.setLineDash([]);
+
+      // 3. Compact mode + live count badge anchored above the top-left corner of the marquee box
+      const modeText = isCrossing
+        ? `交叉框选 · 碰触 (${marqueePreview.entityIds.length})`
+        : `窗口框选 · 包含 (${marqueePreview.entityIds.length})`;
+      ctx.font = '600 10.5px "IBM Plex Sans", system-ui, sans-serif';
+      const tw = ctx.measureText(modeText).width + 12;
+      const th = 19;
+      const bx = Math.min(Math.max(rx, 8), Math.max(8, size.width - tw - 8));
+      const by = ry - th - 5 >= 48 ? ry - th - 5 : Math.min(ry + rh + 5, size.height - th - 48);
+
+      ctx.fillStyle = strokeColor;
+      ctx.beginPath();
+      ctx.roundRect(bx, by, tw, th, 4);
+      ctx.fill();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(modeText, bx + 6, by + th / 2 + 0.5);
+
+      ctx.restore();
+    }
+
     ctx.restore();
   }, [
     activeRotatePivot,
     activeSnap,
     arcDraft,
+    arrayValidation,
     booleanContourA,
     booleanContourB,
     booleanLivePreview,
@@ -2231,14 +3182,21 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
     diagnosticPointIds,
     doc,
     dofViewEnabled,
+    editingGroupId,
     effectiveRotateEntityIds,
     filterState,
     hoveredBooleanContour,
     hoveredConstraintId,
     hoveredEntityId,
+    hoveredMirrorAxisId,
     hoveredPointId,
     hoveredSmartRecId,
     lineStart,
+    marqueeBox,
+    marqueePreview,
+    mirrorPickStep,
+    parsedArrayParams,
+    previewMirrorAxisId,
     rectStart,
     rotateAngleInput,
     rotateDrag,
@@ -2255,6 +3213,9 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
     smartRecs,
     solveResult,
     tool,
+    validArraySourceIds,
+    validMirrorAxisId,
+    validMirrorSourceIds,
     worldToScreen,
   ]);
 
@@ -2286,6 +3247,7 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       setArcDraft(null);
       setRotateDrag(null);
       setRotatePickingPivot(false);
+      setMarqueeBox(null);
       return;
     }
 
@@ -2331,6 +3293,55 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       setInlineDim(null);
 
       if (hit.pointId) {
+        if (isPointLocked(doc, hit.pointId)) {
+          const lockedOwner = Object.values(doc.entities).find((ent) => {
+            if (!isEntityLocked(doc, ent)) return false;
+            if (ent.type === 'LINE') return ent.p1 === hit.pointId || ent.p2 === hit.pointId;
+            if (ent.type === 'CIRCLE') return ent.center === hit.pointId;
+            return ent.center === hit.pointId || ent.p1 === hit.pointId || ent.p2 === hit.pointId;
+          });
+          if (lockedOwner) {
+            onLockedEntityAttempt?.(lockedOwner.id, getEntityLayer(doc, lockedOwner).name);
+          }
+          return;
+        }
+
+        const ptGroups = findGroupsForPoint(doc, hit.pointId);
+        const lockedGroup = ptGroups.find((g) => g.id !== editingGroupId) ?? null;
+
+        // Outside group edit mode, clicking/dragging any vertex of a grouped entity selects & moves the whole group as a unit
+        if (lockedGroup && !ptGroups.some((g) => g.id === editingGroupId)) {
+          if (editingGroupId) {
+            onExitGroupEdit();
+          }
+          const nextEnts = toggleEntityWithGroupAwareness(
+            doc,
+            selectedEntities,
+            lockedGroup.entityIds[0],
+            e.shiftKey,
+            null
+          ).filter((id) => isEntityVisible(doc, id) && !isEntityLocked(doc, id));
+          onSelectEntities(nextEnts, e.shiftKey ? selectedPoints : []);
+
+          const pids = collectDragPointIdsForEntities(doc, lockedGroup.entityIds).filter(
+            (pid) => !isPointLocked(doc, pid)
+          );
+          const origPositions: Record<PointId, Vec2> = {};
+          for (const pid of pids) {
+            if (doc.points[pid]) {
+              origPositions[pid] = { x: doc.points[pid].x, y: doc.points[pid].y };
+            }
+          }
+          if (pids.length > 0) {
+            draggingRef.current = {
+              pointIds: pids,
+              origPositions,
+              startWorld: rawW,
+            };
+          }
+          return;
+        }
+
         const nextPts = e.shiftKey
           ? selectedPoints.includes(hit.pointId)
             ? selectedPoints.filter((id) => id !== hit.pointId)
@@ -2351,25 +3362,44 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       }
 
       if (hit.entityId) {
-        const nextEnts = e.shiftKey
-          ? selectedEntities.includes(hit.entityId)
-            ? selectedEntities.filter((id) => id !== hit.entityId)
-            : [...selectedEntities, hit.entityId]
-          : [hit.entityId];
+        if (isEntityLocked(doc, hit.entityId)) {
+          onLockedEntityAttempt?.(hit.entityId, getEntityLayer(doc, hit.entityId).name);
+          return;
+        }
+
+        let effectiveEditGroupId = editingGroupId;
+        if (effectiveEditGroupId) {
+          const activeMembers = doc.groups?.[effectiveEditGroupId]?.entityIds ?? [];
+          if (!activeMembers.includes(hit.entityId)) {
+            onExitGroupEdit();
+            effectiveEditGroupId = null;
+          }
+        }
+
+        const nextEnts = toggleEntityWithGroupAwareness(
+          doc,
+          selectedEntities,
+          hit.entityId,
+          e.shiftKey,
+          effectiveEditGroupId
+        ).filter((id) => isEntityVisible(doc, id) && !isEntityLocked(doc, id));
         onSelectEntities(nextEnts, e.shiftKey ? selectedPoints : []);
 
-        // Begin live parametric dragging of whole entity!
-        const ent = doc.entities[hit.entityId];
-        if (ent) {
-          const pids =
-            ent.type === 'LINE'
-              ? [ent.p1, ent.p2]
-              : ent.type === 'CIRCLE'
-                ? [ent.center]
-                : [ent.center, ent.p1, ent.p2];
+        // Begin live parametric dragging: whole group when not editing that group, else single entity
+        const hitGroup = findGroupForEntity(doc, hit.entityId);
+        const dragEntityIds =
+          hitGroup && hitGroup.id !== effectiveEditGroupId
+            ? hitGroup.entityIds
+            : [hit.entityId];
+        const pids = collectDragPointIdsForEntities(doc, dragEntityIds).filter(
+          (pid) => !isPointLocked(doc, pid)
+        );
+        if (pids.length > 0) {
           const origPositions: Record<PointId, Vec2> = {};
           for (const pid of pids) {
-            if (doc.points[pid]) origPositions[pid] = { x: doc.points[pid].x, y: doc.points[pid].y };
+            if (doc.points[pid]) {
+              origPositions[pid] = { x: doc.points[pid].x, y: doc.points[pid].y };
+            }
           }
           draggingRef.current = {
             pointIds: pids,
@@ -2380,10 +3410,16 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
         return;
       }
 
-      // Clicked empty space -> clear selection
-      if (!e.shiftKey) {
-        onSelectEntities([], []);
-      }
+      // Pressed on empty canvas space -> begin marquee box selection (or clear on simple click release)
+      setMarqueeBox({
+        target: 'SELECT',
+        startScreen: { x: sx, y: sy },
+        currentScreen: { x: sx, y: sy },
+        startWorld: rawW,
+        currentWorld: rawW,
+        additive: e.shiftKey,
+        active: false,
+      });
       return;
     }
 
@@ -2495,6 +3531,85 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       return;
     }
 
+    if (tool === 'MIRROR') {
+      const hit = hitTest(sx, sy);
+      if (!hit.entityId) {
+        if (mirrorPickStep === 'ENTITIES') {
+          setMarqueeBox({
+            target: 'MIRROR',
+            startScreen: { x: sx, y: sy },
+            currentScreen: { x: sx, y: sy },
+            startWorld: rawW,
+            currentWorld: rawW,
+            additive: e.shiftKey,
+            active: false,
+          });
+        }
+        return;
+      }
+      const ent = doc.entities[hit.entityId];
+      if (!ent) return;
+
+      if (mirrorPickStep === 'AXIS') {
+        if (ent.type === 'LINE') {
+          setMirrorAxisId(ent.id);
+          setMirrorSourceIds((prev) => prev.filter((id) => id !== ent.id));
+        }
+        return;
+      }
+
+      // In ENTITIES step: clicking a construction line when sources are already chosen smartly assigns it as axis
+      if (
+        ent.type === 'LINE' &&
+        ent.construction &&
+        validMirrorSourceIds.length > 0 &&
+        !validMirrorAxisId &&
+        !e.shiftKey
+      ) {
+        setMirrorAxisId(ent.id);
+        return;
+      }
+
+      // Toggle entity in mirror source set
+      if (ent.id === validMirrorAxisId) {
+        setMirrorAxisId(null);
+      }
+      setMirrorSourceIds((prev) =>
+        prev.includes(ent.id) ? prev.filter((id) => id !== ent.id) : [...prev, ent.id]
+      );
+      return;
+    }
+
+    if (tool === 'ARRAY') {
+      const hit = hitTest(sx, sy);
+      if (!hit.entityId) {
+        setMarqueeBox({
+          target: 'ARRAY',
+          startScreen: { x: sx, y: sy },
+          currentScreen: { x: sx, y: sy },
+          startWorld: rawW,
+          currentWorld: rawW,
+          additive: e.shiftKey,
+          active: false,
+        });
+        return;
+      }
+      const ent = doc.entities[hit.entityId];
+      if (!ent) return;
+      setArraySourceIds((prev) => {
+        const next = prev.includes(ent.id)
+          ? prev.filter((id) => id !== ent.id)
+          : [...prev, ent.id];
+        if (prev.length === 0 && next.length > 0) {
+          const suggested = suggestArraySpacing(doc, next);
+          setArrayColSpacingInput(String(suggested.colSpacing));
+          setArrayRowSpacingInput(String(suggested.rowSpacing));
+        }
+        return next;
+      });
+      return;
+    }
+
     if (tool === 'CHAMFER' || tool === 'FILLET') {
       const hit = hitTest(sx, sy);
       if (hit.entityId && doc.entities[hit.entityId]?.type === 'LINE') {
@@ -2574,6 +3689,21 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       return;
     }
 
+    if (marqueeBox) {
+      const dragPx = Math.hypot(sx - marqueeBox.startScreen.x, sy - marqueeBox.startScreen.y);
+      setMarqueeBox((prev) =>
+        prev
+          ? {
+              ...prev,
+              currentScreen: { x: sx, y: sy },
+              currentWorld: w,
+              active: prev.active || dragPx >= 4,
+            }
+          : null
+      );
+      return;
+    }
+
     if (draggingRef.current) {
       const dx = w.x - draggingRef.current.startWorld.x;
       const dy = w.y - draggingRef.current.startWorld.y;
@@ -2622,6 +3752,32 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
         onHoverConstraint(null);
       }
       setActiveSnap(rotatePickingPivot ? computeSnap(w) : null);
+      return;
+    }
+
+    if (tool === 'MIRROR') {
+      const hit = hitTest(sx, sy);
+      setHoveredEntityId(hit.entityId);
+      setHoveredPointId(null);
+      const isLine = Boolean(hit.entityId && doc.entities[hit.entityId]?.type === 'LINE');
+      setHoveredMirrorAxisId(isLine ? hit.entityId : null);
+      if (hoveredMarkerTip) {
+        setHoveredMarkerTip(null);
+        onHoverConstraint(null);
+      }
+      setActiveSnap(null);
+      return;
+    }
+
+    if (tool === 'ARRAY') {
+      const hit = hitTest(sx, sy);
+      setHoveredEntityId(hit.entityId);
+      setHoveredPointId(null);
+      if (hoveredMarkerTip) {
+        setHoveredMarkerTip(null);
+        onHoverConstraint(null);
+      }
+      setActiveSnap(null);
       return;
     }
 
@@ -2687,24 +3843,59 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
     }
   };
 
+  const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (tool !== 'SELECT') return;
+    const { sx, sy } = getLocalMouse(e);
+    const hit = hitTest(sx, sy);
+    if (hit.dimId || hit.markerBox) return;
+
+    if (hit.entityId) {
+      const grp = findGroupForEntity(doc, hit.entityId);
+      if (grp && editingGroupId !== grp.id) {
+        onEnterGroupEdit(grp.id);
+        onSelectEntities([hit.entityId], []);
+      }
+      return;
+    }
+
+    if (hit.pointId) {
+      const ptGroups = findGroupsForPoint(doc, hit.pointId);
+      if (ptGroups.length > 0 && editingGroupId !== ptGroups[0].id) {
+        onEnterGroupEdit(ptGroups[0].id);
+        onSelectEntities([], [hit.pointId]);
+      }
+      return;
+    }
+
+    if (editingGroupId) {
+      onExitGroupEdit();
+    }
+  };
+
   const cursorClass =
-    tool === 'PAN'
-      ? 'cursor-grab active:cursor-grabbing'
-      : tool === 'ROTATE'
-        ? rotatePickingPivot
-          ? 'cursor-crosshair'
-          : rotateDrag
-            ? 'cursor-grabbing'
-            : 'cursor-grab'
-        : tool === 'BOOLEAN'
-          ? hoveredBooleanContour
-            ? 'cursor-pointer'
-            : 'cursor-default'
-          : tool === 'SELECT'
-            ? hoveredEntityId || hoveredPointId || hoveredMarkerTip
+    marqueeBox?.active
+      ? 'cursor-crosshair'
+      : tool === 'PAN'
+        ? 'cursor-grab active:cursor-grabbing'
+        : tool === 'ROTATE'
+          ? rotatePickingPivot
+            ? 'cursor-crosshair'
+            : rotateDrag
+              ? 'cursor-grabbing'
+              : 'cursor-grab'
+          : tool === 'MIRROR' || tool === 'ARRAY'
+            ? hoveredEntityId
               ? 'cursor-pointer'
               : 'cursor-default'
-            : 'cursor-crosshair';
+            : tool === 'BOOLEAN'
+              ? hoveredBooleanContour
+                ? 'cursor-pointer'
+                : 'cursor-default'
+              : tool === 'SELECT'
+                ? hoveredEntityId || hoveredPointId || hoveredMarkerTip
+                  ? 'cursor-pointer'
+                  : 'cursor-default'
+                : 'cursor-crosshair';
 
   const dofCounts = Object.values(solveResult.entityDof).reduce(
     (acc, info) => {
@@ -2715,6 +3906,10 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
   );
 
   const activeGridStep = computeGridStep(camera.scale);
+  const arrayGroupCount = Object.values(doc.groups ?? {}).filter((g) => Boolean(g.arrayMeta)).length;
+  const docLayers = getDocumentLayers(doc);
+  const activeLayer = getActiveLayer(doc);
+  const layerStats = getHiddenAndLockedEntityCounts(doc);
 
   return (
     <div
@@ -2723,6 +3918,9 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       data-testid="cad-viewport"
       data-dof={solveResult.dof}
       data-dof-view={dofViewEnabled ? 'on' : 'off'}
+      data-marquee-active={marqueeBox?.active ? 'yes' : 'no'}
+      data-marquee-mode={marqueePreview?.mode ?? 'none'}
+      data-marquee-count={marqueePreview?.entityIds.length ?? 0}
       data-grid-visible={showGrid ? 'on' : 'off'}
       data-constraint-filter={constraintFilter}
       data-filtered-constraint-count={filterState.matchCount}
@@ -2745,6 +3943,18 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       }
       data-tool={tool}
       data-rotate-pivot={`${activeRotatePivot.x.toFixed(1)},${activeRotatePivot.y.toFixed(1)}`}
+      data-mirror-sources={validMirrorSourceIds.length}
+      data-mirror-axis={validMirrorAxisId ?? ''}
+      data-mirror-preview={validMirrorSourceIds.length > 0 && previewMirrorAxisId ? 'yes' : 'no'}
+      data-array-sources={validArraySourceIds.length}
+      data-array-group-count={arrayGroupCount}
+      data-group-count={Object.keys(doc.groups ?? {}).length}
+      data-editing-group={editingGroupId ?? ''}
+      data-layer-count={docLayers.length}
+      data-active-layer={activeLayer.id}
+      data-hidden-entity-count={layerStats.hiddenCount}
+      data-locked-entity-count={layerStats.lockedCount}
+      data-selected-entities={selectedEntities.join(',')}
       data-entity-count={Object.keys(doc.entities).length}
       data-constraint-count={Object.keys(doc.constraints).length}
     >
@@ -2851,6 +4061,36 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
           )}
         </div>
 
+        <span className="w-px h-3.5 bg-slate-200" aria-hidden="true" />
+
+        {/* Active Drawing Layer Quick Button */}
+        <button
+          type="button"
+          data-testid="canvas-active-layer-btn"
+          onClick={onOpenLayersTab}
+          title={`当前绘图图层：${activeLayer.name}（点击打开右侧图层管理器）`}
+          className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 hover:text-blue-700 transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded px-1 py-0.5"
+        >
+          <Layers className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+          <span
+            className="w-2.5 h-2.5 rounded-[2px] border border-black/15 shrink-0"
+            style={{ backgroundColor: activeLayer.color }}
+            aria-hidden="true"
+          />
+          <span className="max-w-[78px] truncate">{activeLayer.name}</span>
+          {!activeLayer.visible && (
+            <EyeOff className="w-3 h-3 text-slate-400 shrink-0" aria-label="当前图层已隐藏" />
+          )}
+          {activeLayer.locked && (
+            <Lock className="w-3 h-3 text-amber-600 shrink-0" aria-label="当前图层已锁定" />
+          )}
+          {layerStats.hiddenCount > 0 && (
+            <span className="text-[10.5px] font-mono tabular-nums text-slate-400">
+              · {layerStats.hiddenCount}隐藏
+            </span>
+          )}
+        </button>
+
         {dofViewEnabled && (
           <>
             <span className="w-px h-3.5 bg-slate-200" aria-hidden="true" />
@@ -2930,6 +4170,7 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
         onMouseLeave={handleMouseUp}
+        onDoubleClick={handleDoubleClick}
         onContextMenu={(e) => e.preventDefault()}
         data-testid="cad-canvas"
       />
@@ -3366,12 +4607,479 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
         </div>
       )}
 
+      {/* Mirror Tool Floating Control HUD */}
+      {tool === 'MIRROR' && (
+        <div
+          data-testid="mirror-hud"
+          className="absolute bottom-12 left-1/2 -translate-x-1/2 z-20 flex flex-col gap-1.5 px-3 py-2 bg-white/95 backdrop-blur-sm border border-violet-200 shadow-md rounded-md text-xs text-slate-800 max-w-[96%]"
+        >
+          {/* Row 1: Core workflow steps + parametric toggle + Execute */}
+          <div className="flex items-center gap-2 flex-nowrap">
+            <span className="inline-flex items-center gap-1 font-semibold text-violet-700 whitespace-nowrap">
+              <FlipHorizontal2 className="w-3.5 h-3.5" />
+              镜像图元
+            </span>
+
+            {/* Step 1 & Step 2 switcher */}
+            <div className="inline-flex items-center bg-slate-100 rounded p-0.5 border border-slate-200/80">
+              <button
+                type="button"
+                data-testid="mirror-step-entities"
+                onClick={() => setMirrorPickStep('ENTITIES')}
+                className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                  mirrorPickStep === 'ENTITIES'
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                1. 选择图元 ({validMirrorSourceIds.length})
+              </button>
+              <button
+                type="button"
+                data-testid="mirror-step-axis"
+                onClick={() => setMirrorPickStep('AXIS')}
+                className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                  mirrorPickStep === 'AXIS'
+                    ? 'bg-violet-600 text-white'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                2. 指定对称轴 ({validMirrorAxisId ?? '未选'})
+              </button>
+            </div>
+
+            {/* Select all solid entities helper */}
+            <button
+              type="button"
+              data-testid="mirror-select-all"
+              onClick={() => {
+                const solidIds = Object.values(doc.entities)
+                  .filter((e) => !e.construction && e.id !== validMirrorAxisId)
+                  .map((e) => e.id);
+                setMirrorSourceIds(solidIds);
+                if (solidIds.length > 0 && !validMirrorAxisId) {
+                  setMirrorPickStep('AXIS');
+                }
+              }}
+              className="px-2 py-0.5 text-[11px] font-medium rounded border border-slate-200 bg-white text-slate-700 hover:border-indigo-400 hover:text-indigo-700 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              全选实线
+            </button>
+
+            <div className="w-px h-4 bg-slate-200 shrink-0" />
+
+            {/* Parametric symmetry toggle */}
+            <label
+              className="inline-flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer whitespace-nowrap select-none"
+              title="开启后自动生成 ⇹ 对称约束与等径约束，修改一侧尺寸时另一侧实时联动"
+            >
+              <input
+                type="checkbox"
+                data-testid="mirror-parametric-toggle"
+                checked={mirrorParametric}
+                onChange={(e) => setMirrorParametric(e.target.checked)}
+                className="rounded border-slate-300 text-violet-600 focus:ring-violet-500 cursor-pointer"
+              />
+              <span>参数化对称约束 (⇹)</span>
+            </label>
+
+            {/* Execute button */}
+            <button
+              type="button"
+              data-testid="mirror-apply-btn"
+              disabled={validMirrorSourceIds.length === 0 || !validMirrorAxisId}
+              onClick={() => {
+                if (validMirrorSourceIds.length === 0 || !validMirrorAxisId) return;
+                onMirrorEntities({
+                  entityIds: validMirrorSourceIds,
+                  axisLineId: validMirrorAxisId,
+                  createSymmetryConstraints: mirrorParametric,
+                });
+                setMirrorSourceIds([]);
+                setMirrorPickStep('ENTITIES');
+              }}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded transition-colors whitespace-nowrap ${
+                validMirrorSourceIds.length > 0 && validMirrorAxisId
+                  ? 'bg-violet-600 hover:bg-violet-700 text-white cursor-pointer'
+                  : 'bg-slate-200 text-slate-400 cursor-not-allowed'
+              }`}
+            >
+              <Check className="w-3.5 h-3.5" />
+              执行镜像 (Enter)
+            </button>
+          </div>
+
+          {/* Row 2: Quick construction axis creators + status readout + reset */}
+          <div className="flex items-center justify-between gap-3 text-[11px] text-slate-600">
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                data-testid="mirror-create-v-axis"
+                onClick={() => {
+                  const newAxisId = onCreateMirrorAxis('VERTICAL', validMirrorSourceIds);
+                  if (newAxisId) {
+                    setMirrorAxisId(newAxisId);
+                  }
+                }}
+                title="在图元右侧自动生成一条固定的竖直点划线构造轴并设为对称轴"
+                className="px-2 py-0.5 text-[11px] font-medium rounded border border-violet-200 bg-violet-50/70 text-violet-700 hover:bg-violet-100 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                + 竖直构造轴
+              </button>
+              <button
+                type="button"
+                data-testid="mirror-create-h-axis"
+                onClick={() => {
+                  const newAxisId = onCreateMirrorAxis('HORIZONTAL', validMirrorSourceIds);
+                  if (newAxisId) {
+                    setMirrorAxisId(newAxisId);
+                  }
+                }}
+                title="在图元下方自动生成一条固定的水平点划线构造轴并设为对称轴"
+                className="px-2 py-0.5 text-[11px] font-medium rounded border border-violet-200 bg-violet-50/70 text-violet-700 hover:bg-violet-100 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                + 水平构造轴
+              </button>
+            </div>
+
+            <span data-testid="mirror-status-readout" className="truncate text-slate-500">
+              {validMirrorSourceIds.length === 0
+                ? '点击选择待镜像图元，或点击「全选实线」'
+                : !validMirrorAxisId
+                  ? '点击画布上的构造线/直线作为对称轴，或一键生成构造轴'
+                  : `已就绪：镜像 ${validMirrorSourceIds.length} 个图元 · 对称轴 ${validMirrorAxisId}`}
+            </span>
+
+            {(validMirrorSourceIds.length > 0 || validMirrorAxisId) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMirrorSourceIds([]);
+                  setMirrorAxisId(null);
+                  setMirrorPickStep('ENTITIES');
+                }}
+                className="text-slate-400 hover:text-slate-700 underline underline-offset-2 whitespace-nowrap cursor-pointer shrink-0"
+              >
+                重置
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Rectangular Matrix Array Floating Control HUD */}
+      {tool === 'ARRAY' && (
+        <form
+          data-testid="array-hud"
+          onMouseDown={(e) => e.stopPropagation()}
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!arrayValidation.ok) return;
+            onApplyRectangularArray({
+              entityIds: arrayValidation.validEntityIds,
+              rows: parsedArrayParams.rows,
+              cols: parsedArrayParams.cols,
+              rowSpacing: parsedArrayParams.rowSpacing,
+              colSpacing: parsedArrayParams.colSpacing,
+              createConstraints: arrayParametric,
+            });
+          }}
+          className="absolute bottom-12 left-1/2 -translate-x-1/2 z-20 flex flex-col gap-1.5 px-3 py-2 bg-white/95 backdrop-blur-sm border border-sky-200 shadow-md rounded-md text-xs text-slate-800 max-w-[96%]"
+        >
+          {/* Row 1: Rows, Cols, X/Y spacing, parametric constraint toggle, Generate CTA */}
+          <div className="flex items-center gap-2 flex-nowrap">
+            <span className="inline-flex items-center gap-1 font-semibold text-sky-700 whitespace-nowrap">
+              <LayoutGrid className="w-3.5 h-3.5 shrink-0" />
+              矩阵阵列
+            </span>
+
+            <div className="w-px h-4 bg-slate-200 shrink-0" />
+
+            <label className="inline-flex items-center gap-1 text-[11px] text-slate-600 whitespace-nowrap">
+              <span>行</span>
+              <input
+                type="number"
+                min={1}
+                max={MAX_ARRAY_DIM}
+                step={1}
+                aria-label="阵列行数"
+                data-testid="array-rows-input"
+                value={arrayRowsInput}
+                onChange={(e) => setArrayRowsInput(e.target.value)}
+                className="w-11 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-sky-500"
+              />
+            </label>
+
+            <label className="inline-flex items-center gap-1 text-[11px] text-slate-600 whitespace-nowrap">
+              <span>列</span>
+              <input
+                type="number"
+                min={1}
+                max={MAX_ARRAY_DIM}
+                step={1}
+                aria-label="阵列列数"
+                data-testid="array-cols-input"
+                value={arrayColsInput}
+                onChange={(e) => setArrayColsInput(e.target.value)}
+                className="w-11 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-sky-500"
+              />
+            </label>
+
+            <div className="w-px h-4 bg-slate-200 shrink-0" />
+
+            <div className="inline-flex items-center gap-1 text-[11px] text-slate-600 whitespace-nowrap">
+              <label htmlFor="array-col-spacing-input">X间距</label>
+              <input
+                id="array-col-spacing-input"
+                type="number"
+                step={1}
+                aria-label="X 列间距 (mm)"
+                data-testid="array-col-spacing-input"
+                value={arrayColSpacingInput}
+                onChange={(e) => setArrayColSpacingInput(e.target.value)}
+                className="w-14 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-sky-500"
+              />
+              <button
+                type="button"
+                data-testid="array-flip-x"
+                title="反转 X 列方向（正/负）"
+                onClick={() => {
+                  const v = Number.parseFloat(arrayColSpacingInput);
+                  if (Number.isFinite(v) && v !== 0) setArrayColSpacingInput(String(-v));
+                }}
+                className="px-1 py-0.5 text-[10px] font-mono rounded border border-slate-200 bg-slate-50 hover:bg-sky-50 hover:border-sky-300 text-slate-600 cursor-pointer"
+              >
+                ±
+              </button>
+            </div>
+
+            <div className="inline-flex items-center gap-1 text-[11px] text-slate-600 whitespace-nowrap">
+              <label htmlFor="array-row-spacing-input">Y间距</label>
+              <input
+                id="array-row-spacing-input"
+                type="number"
+                step={1}
+                aria-label="Y 行间距 (mm)"
+                data-testid="array-row-spacing-input"
+                value={arrayRowSpacingInput}
+                onChange={(e) => setArrayRowSpacingInput(e.target.value)}
+                className="w-14 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-sky-500"
+              />
+              <button
+                type="button"
+                data-testid="array-flip-y"
+                title="反转 Y 行方向（正/负）"
+                onClick={() => {
+                  const v = Number.parseFloat(arrayRowSpacingInput);
+                  if (Number.isFinite(v) && v !== 0) setArrayRowSpacingInput(String(-v));
+                }}
+                className="px-1 py-0.5 text-[10px] font-mono rounded border border-slate-200 bg-slate-50 hover:bg-sky-50 hover:border-sky-300 text-slate-600 cursor-pointer"
+              >
+                ±
+              </button>
+              <span className="text-[10px] font-mono text-slate-400">mm</span>
+            </div>
+
+            <div className="w-px h-4 bg-slate-200 shrink-0" />
+
+            <label
+              className="inline-flex items-center gap-1 text-[11px] text-slate-700 cursor-pointer whitespace-nowrap select-none"
+              title="开启后自动添加 ⊞ 位置偏移约束与等径约束，编辑源图元或间距时整个阵列实时联动"
+            >
+              <input
+                type="checkbox"
+                data-testid="array-parametric-toggle"
+                checked={arrayParametric}
+                onChange={(e) => setArrayParametric(e.target.checked)}
+                className="rounded border-slate-300 text-sky-600 focus:ring-sky-500 cursor-pointer"
+              />
+              <span>位置约束 (⊞)</span>
+            </label>
+
+            <button
+              type="submit"
+              data-testid="array-apply-btn"
+              disabled={!arrayValidation.ok}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded transition-colors whitespace-nowrap ${
+                arrayValidation.ok
+                  ? 'bg-sky-600 hover:bg-sky-700 text-white cursor-pointer'
+                  : 'bg-slate-200 text-slate-400 cursor-not-allowed'
+              }`}
+            >
+              <Check className="w-3.5 h-3.5" />
+              生成阵列 (Enter)
+            </button>
+          </div>
+
+          {/* Row 2: Quick source helpers + live readout + clear */}
+          <div className="flex items-center justify-between gap-3 text-[11px] text-slate-600">
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                data-testid="array-select-all"
+                onClick={() => {
+                  const solidIds = Object.values(doc.entities)
+                    .filter((e) => !e.construction)
+                    .map((e) => e.id);
+                  setArraySourceIds(solidIds);
+                  if (solidIds.length > 0) {
+                    const suggested = suggestArraySpacing(doc, solidIds);
+                    setArrayColSpacingInput(String(suggested.colSpacing));
+                    setArrayRowSpacingInput(String(suggested.rowSpacing));
+                  }
+                }}
+                className="px-2 py-0.5 text-[11px] font-medium rounded border border-slate-200 bg-white text-slate-700 hover:border-sky-400 hover:text-sky-700 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                全选实线
+              </button>
+              <button
+                type="button"
+                data-testid="array-auto-spacing"
+                disabled={validArraySourceIds.length === 0}
+                onClick={() => {
+                  if (validArraySourceIds.length === 0) return;
+                  const suggested = suggestArraySpacing(doc, validArraySourceIds);
+                  setArrayColSpacingInput(String(suggested.colSpacing));
+                  setArrayRowSpacingInput(String(suggested.rowSpacing));
+                }}
+                className={`px-2 py-0.5 text-[11px] font-medium rounded border transition-colors whitespace-nowrap ${
+                  validArraySourceIds.length > 0
+                    ? 'border-sky-200 bg-sky-50/70 text-sky-700 hover:bg-sky-100 cursor-pointer'
+                    : 'border-slate-200 bg-slate-50 text-slate-400 cursor-not-allowed'
+                }`}
+              >
+                推荐间距
+              </button>
+            </div>
+
+            <span
+              data-testid="array-status-readout"
+              className={`truncate font-mono tabular-nums ${
+                !arrayValidation.ok && validArraySourceIds.length > 0
+                  ? 'text-red-600 font-sans'
+                  : 'text-slate-500 font-sans'
+              }`}
+            >
+              {validArraySourceIds.length === 0
+                ? '点击或框选画布图元作为阵列源对象'
+                : !arrayValidation.ok
+                  ? arrayValidation.error
+                  : `源图元 ${validArraySourceIds.length} 个 · ${parsedArrayParams.rows}行×${parsedArrayParams.cols}列 = ${parsedArrayParams.rows * parsedArrayParams.cols} 组实例（共 ${arrayValidation.totalEntityCount} 个图元）`}
+            </span>
+
+            {validArraySourceIds.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setArraySourceIds([])}
+                className="text-slate-400 hover:text-slate-700 underline underline-offset-2 whitespace-nowrap cursor-pointer shrink-0"
+              >
+                清空
+              </button>
+            )}
+          </div>
+        </form>
+      )}
+
+      {/* Floating Group Edit Mode HUD (Active when editingGroupId is set) */}
+      {editingGroupId && doc.groups?.[editingGroupId] && tool === 'SELECT' && (() => {
+        const grp = doc.groups[editingGroupId];
+        return (
+          <div
+            role="toolbar"
+            aria-label="编组展开编辑工具栏"
+            data-testid="group-edit-hud"
+            onMouseDown={(e) => e.stopPropagation()}
+            className="absolute bottom-12 left-1/2 -translate-x-1/2 z-25 w-max max-w-[calc(100%-32px)] bg-white/95 backdrop-blur-md border border-indigo-300 shadow-lg rounded-lg px-3 py-2 flex items-center gap-2.5 text-xs text-slate-800"
+          >
+            <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-700 whitespace-nowrap">
+              <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+              正在编辑编组
+            </span>
+
+            {renamingGroupHud ? (
+              <form
+                className="inline-flex items-center gap-1"
+                onSubmit={(ev) => {
+                  ev.preventDefault();
+                  if (groupHudName.trim()) {
+                    onRenameGroup(grp.id, groupHudName.trim());
+                  }
+                  setRenamingGroupHud(false);
+                }}
+              >
+                <input
+                  type="text"
+                  autoFocus
+                  data-testid="group-edit-rename-input"
+                  value={groupHudName}
+                  onChange={(ev) => setGroupHudName(ev.target.value)}
+                  onBlur={() => {
+                    if (groupHudName.trim()) {
+                      onRenameGroup(grp.id, groupHudName.trim());
+                    }
+                    setRenamingGroupHud(false);
+                  }}
+                  onKeyDown={(ev) => {
+                    if (ev.key === 'Escape') {
+                      ev.stopPropagation();
+                      setRenamingGroupHud(false);
+                    }
+                  }}
+                  className="w-28 px-1.5 py-0.5 text-xs bg-white border border-indigo-400 rounded text-slate-900 focus:outline-none"
+                />
+              </form>
+            ) : (
+              <button
+                type="button"
+                data-testid="group-edit-rename-btn"
+                onClick={() => {
+                  setGroupHudName(grp.name);
+                  setRenamingGroupHud(true);
+                }}
+                title="点击重命名该编组"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-900 font-semibold hover:bg-indigo-100 cursor-pointer whitespace-nowrap"
+              >
+                <Group className="w-3 h-3 text-indigo-600" />
+                <span>{grp.name}</span>
+                <Pencil className="w-2.5 h-2.5 text-indigo-500" />
+              </button>
+            )}
+
+            <span className="text-[11px] text-slate-500 whitespace-nowrap">
+              {grp.entityIds.length} 个图元 · 可单独选择、移动或修改约束
+            </span>
+
+            <div className="w-px h-4 bg-slate-200 shrink-0" />
+
+            <button
+              type="button"
+              data-testid="group-edit-ungroup-btn"
+              onClick={() => onUngroupGroup(grp.id)}
+              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border border-slate-200 bg-white text-slate-700 hover:border-amber-400 hover:text-amber-700 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Ungroup className="w-3 h-3" />
+              解散编组
+            </button>
+
+            <button
+              type="button"
+              data-testid="group-edit-exit-btn"
+              onClick={onExitGroupEdit}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded bg-indigo-600 hover:bg-indigo-700 text-white transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Check className="w-3.5 h-3.5" />
+              完成编辑 (Esc)
+            </button>
+          </div>
+        );
+      })()}
+
       {/* Floating Angle Visual Mismatch Detection Banner */}
       {mismatchedAngles.length > 0 && (
         <div
           data-testid="angle-mismatch-banner"
           className={`absolute left-1/2 -translate-x-1/2 z-20 flex items-center gap-2.5 px-3 py-2 bg-amber-50/95 backdrop-blur-sm border border-amber-300 shadow-md rounded-md text-xs text-amber-950 max-w-[92%] ${
-            tool === 'BOOLEAN' || tool === 'ROTATE' ? 'top-14' : 'bottom-12'
+            tool === 'BOOLEAN' || tool === 'ROTATE' || tool === 'MIRROR' || tool === 'ARRAY' || Boolean(editingGroupId) ? 'top-14' : 'bottom-12'
           }`}
         >
           <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />

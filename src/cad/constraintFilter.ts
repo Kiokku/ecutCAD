@@ -25,6 +25,8 @@ export const GEOMETRIC_FILTER_TYPES: ConstraintType[] = [
   'HORIZONTAL',
   'VERTICAL',
   'EQUAL',
+  'SYMMETRIC',
+  'OFFSET',
   'COLLINEAR',
   'FIXED',
 ];

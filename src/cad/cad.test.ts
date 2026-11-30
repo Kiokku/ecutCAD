@@ -1,21 +1,39 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  addArc,
   addCircle,
   addConstraintRecord,
   addLine,
   addPoint,
   createEmptyDocument,
+  deleteEntitiesFromDoc,
   exportDocumentToDXF,
   scaleDocument,
 } from './document';
+import {
+  canCreateGroupFromSelection,
+  collectDragPointIdsForEntities,
+  computeGroupBounds,
+  createEntityGroup,
+  expandSelectionByGroups,
+  findGroupForEntity,
+  renameEntityGroup,
+  toggleEntityWithGroupAwareness,
+  ungroupByEntityIds,
+} from './groups';
 import { dist } from './math';
 import {
   addParametricRectangle,
   applyChamfer,
   applyFillet,
+  createQuickMirrorAxis,
+  mirrorSketchEntities,
+  reflectPointAcrossLine,
+  toggleEntitiesConstruction,
   tryAddConstraint,
 } from './operations';
+import { computeEntitiesInMarquee, mergeBoxSelection } from './selection';
 import {
   checkCandidateConstraint,
   solveDocument,
@@ -31,7 +49,7 @@ import {
   parseDXFContent,
   parseSVGContent,
 } from './importer';
-import { LineEntity, CircleEntity } from './types';
+import { ArcEntity, CircleEntity, LineEntity } from './types';
 
 test('Over-constraint interception: L1⊥L2 and L1∥L3 intercepts redundant L2⊥L3', () => {
   const doc = buildOverConstraintDemo();
@@ -209,6 +227,7 @@ test('DXF roundtrip export/import and SVG import work accurately', () => {
 
 import {
   CONSTRAINT_SHORTCUTS,
+  CONSTRUCTION_TOGGLE_SHORTCUT,
   resolveKeyboardShortcut,
   TOOL_SHORTCUTS,
 } from './shortcuts';
@@ -219,8 +238,9 @@ test('Tool and geometric constraint shortcuts are 100% disjoint with zero duplic
     .filter((k): k is string => Boolean(k))
     .map((k) => k.toUpperCase());
 
-  assert.equal(toolKeys.length, 11, 'Expected 11 left-rail tool shortcuts');
-  assert.equal(constraintKeys.length, 10, 'Expected 10 top-ribbon geometric constraint shortcuts');
+  assert.equal(toolKeys.length, 13, 'Expected 13 left-rail tool shortcuts');
+  assert.equal(TOOL_SHORTCUTS.ARRAY, 'Z', 'Matrix Array tool must use unused shortcut Z');
+  assert.equal(constraintKeys.length, 11, 'Expected 11 top-ribbon geometric constraint shortcuts');
   assert.equal(new Set(toolKeys).size, toolKeys.length, 'Tool shortcuts must have zero duplicates');
   assert.equal(
     new Set(constraintKeys).size,
@@ -229,6 +249,12 @@ test('Tool and geometric constraint shortcuts are 100% disjoint with zero duplic
   );
   const overlap = toolKeys.filter((k) => constraintKeys.includes(k));
   assert.deepEqual(overlap, [], 'Tool and constraint shortcuts must have zero overlap');
+
+  // Utility shortcuts (I, U) must also be strictly disjoint from tool & constraint keys
+  const allCoreKeys = new Set([...toolKeys, ...constraintKeys]);
+  assert.equal(CONSTRUCTION_TOGGLE_SHORTCUT, 'U');
+  assert.equal(allCoreKeys.has(CONSTRUCTION_TOGGLE_SHORTCUT), false);
+  assert.notEqual(CONSTRUCTION_TOGGLE_SHORTCUT, ANGLE_FLIP_SHORTCUT);
 
   const doc = createEmptyDocument('shortcut-test');
   const p1 = addPoint(doc, 0, 0);
@@ -251,6 +277,10 @@ test('Tool and geometric constraint shortcuts are 100% disjoint with zero duplic
   assert.deepEqual(resolveKeyboardShortcut('c', doc, [], [p1, p3]), {
     kind: 'TOOL',
     tool: 'CIRCLE',
+  });
+  assert.deepEqual(resolveKeyboardShortcut('z', doc, [], []), {
+    kind: 'TOOL',
+    tool: 'ARRAY',
   });
 
   // P: PARALLEL when 2 lines selected, HINT otherwise
@@ -504,6 +534,10 @@ test('Left-rail tool shortcuts (S/M/L/R/C/A/K/F/B/D) switch tools deterministica
   assert.deepEqual(resolveKeyboardShortcut('q', doc, [l1.id], [], 'SELECT'), {
     kind: 'TOOL',
     tool: 'ROTATE',
+  });
+  assert.deepEqual(resolveKeyboardShortcut('w', doc, [l1.id], [], 'SELECT'), {
+    kind: 'TOOL',
+    tool: 'MIRROR',
   });
   assert.deepEqual(resolveKeyboardShortcut('k', doc, [l1.id], [], 'LINE'), {
     kind: 'TOOL',
@@ -1541,6 +1575,801 @@ test('ANGLE supplementary & reflex mode switching, visual mismatch detection, re
   assert.equal(legacyInfo.visualMismatch, true, 'Legacy 30° on 150° physical corner must be detected as visualMismatch');
   assert.ok(Math.abs(legacyInfo.naturalInteriorDeg - 150) < 0.1);
 });
+
+test('Parametric Mirror reflects LINE/CIRCLE/ARC across construction axis, fuses axis vertices, and propagates live parametric updates', () => {
+  // 1. Point reflection accuracy across vertical, horizontal, and 45° diagonal lines
+  const rV = reflectPointAcrossLine({ x: 30, y: 20 }, { x: 0, y: -50 }, { x: 0, y: 50 });
+  assert.ok(Math.hypot(rV.x - -30, rV.y - 20) < 1e-6);
+  const rH = reflectPointAcrossLine({ x: 30, y: 20 }, { x: -50, y: 10 }, { x: 50, y: 10 });
+  assert.ok(Math.hypot(rH.x - 30, rH.y - 0) < 1e-6);
+  const rDiag = reflectPointAcrossLine({ x: 40, y: 10 }, { x: 0, y: 0 }, { x: 100, y: 100 });
+  assert.ok(Math.hypot(rDiag.x - 10, rDiag.y - 40) < 1e-6);
+
+  // 2. Build a fully-constrained half-profile on the right of vertical axis x = 0:
+  //    - Axis line A (x=0, y∈[-60, 80]), initially solid to verify auto-conversion to construction
+  //    - Bottom half edge L_bot: P0(0,0) -> P1(40,0) (P0 lies ON the symmetry axis!)
+  //    - Right vertical edge L_right: P1(40,0) -> P2(40,50)
+  //    - Top sloped edge L_top: P2(40,50) -> P3(0,30) (P3 lies ON the symmetry axis!)
+  //    - Mounting hole circle C1 at (20, 20), R=8
+  //    - Decorative fillet-style arc ARC1 centered at (25, 35) from (30, 35) to (25, 40), R=5, ccw=true
+  const doc = createEmptyDocument('mirror-parametric-test');
+  const ax1 = addPoint(doc, 0, -60, true);
+  const ax2 = addPoint(doc, 0, 80, true);
+  const axisLine = addLine(doc, ax1, ax2);
+  addConstraintRecord(doc, 'FIXED', [], { points: [ax1], fixedPos: { x: 0, y: -60 } });
+  addConstraintRecord(doc, 'FIXED', [], { points: [ax2], fixedPos: { x: 0, y: 80 } });
+
+  // Verify construction toggle helper
+  const toggledOn = toggleEntitiesConstruction(doc, [axisLine.id]);
+  assert.equal(toggledOn.ok, true);
+  assert.equal(toggledOn.construction, true);
+  assert.equal(toggledOn.doc.entities[axisLine.id].construction, true);
+  const toggledOff = toggleEntitiesConstruction(toggledOn.doc, [axisLine.id]);
+  assert.equal(toggledOff.construction, false);
+  assert.equal(Boolean(toggledOff.doc.entities[axisLine.id].construction), false);
+
+  const p0 = addPoint(doc, 0, 0, true);
+  const p1 = addPoint(doc, 40, 0);
+  const p2 = addPoint(doc, 40, 50);
+  const p3 = addPoint(doc, 0, 30, true);
+  const lBot = addLine(doc, p0, p1);
+  const lRight = addLine(doc, p1, p2);
+  const lTop = addLine(doc, p2, p3);
+
+  addConstraintRecord(doc, 'FIXED', [], { points: [p0], fixedPos: { x: 0, y: 0 } });
+  addConstraintRecord(doc, 'FIXED', [], { points: [p3], fixedPos: { x: 0, y: 30 } });
+  addConstraintRecord(doc, 'HORIZONTAL', [lBot.id]);
+  const widthDim = addConstraintRecord(doc, 'DISTANCE', [lBot.id], { value: 40 });
+  addConstraintRecord(doc, 'VERTICAL', [lRight.id]);
+  addConstraintRecord(doc, 'DISTANCE', [lRight.id], { value: 50 });
+
+  const pc = addPoint(doc, 20, 20, true);
+  const hole = addCircle(doc, pc, 8);
+  addConstraintRecord(doc, 'FIXED', [], { points: [pc], fixedPos: { x: 20, y: 20 } });
+  const diaDim = addConstraintRecord(doc, 'DIAMETER', [hole.id], { value: 16 });
+
+  const ac = addPoint(doc, 25, 35, true);
+  const ap1 = addPoint(doc, 30, 35, true);
+  const ap2 = addPoint(doc, 25, 40, true);
+  const arc = addArc(doc, ac, ap1, ap2, 5, true);
+  addConstraintRecord(doc, 'FIXED', [], { points: [ac], fixedPos: { x: 25, y: 35 } });
+  addConstraintRecord(doc, 'FIXED', [], { points: [ap1], fixedPos: { x: 30, y: 35 } });
+  addConstraintRecord(doc, 'FIXED', [], { points: [ap2], fixedPos: { x: 25, y: 40 } });
+
+  const beforeSolve = solveDocument(doc);
+  assert.equal(beforeSolve.dof, 0, 'Source half-profile + axis must start fully constrained (DOF = 0)');
+
+  // 3. Execute parametric Mirror across axisLine
+  const mirrorRes = mirrorSketchEntities(doc, {
+    entityIds: [lBot.id, lRight.id, lTop.id, hole.id, arc.id],
+    axisLineId: axisLine.id,
+    createSymmetryConstraints: true,
+  });
+  assert.equal(mirrorRes.ok, true, mirrorRes.error);
+  assert.equal(mirrorRes.mirroredEntityIds.length, 5, 'Should mirror all 5 entities');
+  assert.equal(mirrorRes.fusedAxisPointCount, 2, 'P0 and P3 lie on x=0 and must be fused without duplication');
+  assert.equal(mirrorRes.doc.entities[axisLine.id].construction, true, 'Axis must be auto-marked as construction line');
+  assert.equal(mirrorRes.equalConstraintIds.length, 1, 'Mirrored circle should receive 1 EQUAL constraint');
+  assert.equal(mirrorRes.symmetryConstraintIds.length, 6, '6 non-axis source points (P1, P2, pc, ac, ap1, ap2) -> 6 SYMMETRIC constraints');
+
+  const solvedMirrored = solveDocument(mirrorRes.doc);
+  assert.equal(solvedMirrored.converged, true);
+  assert.ok(solvedMirrored.maxResidual < 1e-4, `Expected residual < 1e-4, got ${solvedMirrored.maxResidual}`);
+  assert.equal(solvedMirrored.dof, 0, 'Parametric mirror of a DOF=0 profile must preserve DOF = 0');
+
+  // Verify exact mirrored coordinates & arc winding reversal
+  const [mBotId, mRightId, mTopId, mHoleId, mArcId] = mirrorRes.mirroredEntityIds;
+  const mBot = mirrorRes.doc.entities[mBotId] as LineEntity;
+  const mRight = mirrorRes.doc.entities[mRightId] as LineEntity;
+  const mTop = mirrorRes.doc.entities[mTopId] as LineEntity;
+  const mHole = mirrorRes.doc.entities[mHoleId] as CircleEntity;
+  const mArc = mirrorRes.doc.entities[mArcId] as ArcEntity;
+
+  assert.equal(mBot.p1, p0, 'Mirrored bottom edge must share fused vertex P0 on axis');
+  assert.equal(mTop.p2, p3, 'Mirrored top edge must share fused vertex P3 on axis');
+  assert.equal(mBot.p2, mRight.p1, 'Mirrored lines must preserve shared corner topology');
+  assert.ok(Math.hypot(mirrorRes.doc.points[mBot.p2].x - -40, mirrorRes.doc.points[mBot.p2].y - 0) < 1e-4);
+  assert.ok(Math.hypot(mirrorRes.doc.points[mRight.p2].x - -40, mirrorRes.doc.points[mRight.p2].y - 50) < 1e-4);
+  assert.ok(Math.hypot(mirrorRes.doc.points[mHole.center].x - -20, mirrorRes.doc.points[mHole.center].y - 20) < 1e-4);
+  assert.ok(Math.abs(mHole.radius - 8) < 1e-4);
+  assert.equal(mArc.ccw, false, 'Reflection must flip arc winding order (ccw: true -> false)');
+  assert.ok(Math.hypot(mirrorRes.doc.points[mArc.p1].x - -30, mirrorRes.doc.points[mArc.p1].y - 35) < 1e-4);
+
+  // 4. Parametric live propagation: edit half-width 40 -> 65 and hole diameter 16 -> 26
+  const editedWidth = validateDimensionValueChange(mirrorRes.doc, widthDim.id, 65);
+  assert.equal(editedWidth.ok, true, editedWidth.error);
+  const wDoc = editedWidth.solvedDoc!;
+  assert.ok(Math.abs(wDoc.points[p1].x - 65) < 1e-3);
+  assert.ok(
+    Math.abs(wDoc.points[mBot.p2].x - -65) < 1e-3,
+    `Mirrored corner must parametrically track width change to x=-65, got ${wDoc.points[mBot.p2].x}`
+  );
+  assert.ok(
+    Math.abs(wDoc.points[mRight.p2].x - -65) < 1e-3,
+    `Mirrored upper corner must parametrically track width change to x=-65, got ${wDoc.points[mRight.p2].x}`
+  );
+
+  const editedDia = validateDimensionValueChange(wDoc, diaDim.id, 26);
+  assert.equal(editedDia.ok, true, editedDia.error);
+  const dDoc = editedDia.solvedDoc!;
+  assert.ok(
+    Math.abs((dDoc.entities[mHoleId] as CircleEntity).radius - 13) < 1e-3,
+    'Mirrored circle radius must parametrically track diameter edit to R=13'
+  );
+
+  // 5. SYMMETRIC constraint markers & SVG export
+  const markers = computeConstraintMarkers(dDoc);
+  const symMarkers = markers.filter((m) => m.type === 'SYMMETRIC');
+  assert.equal(symMarkers.length, 12, '6 SYMMETRIC constraints should emit 12 paired markers');
+  const svgOut = exportDocumentToSVG(dDoc, solveDocument(dDoc));
+  assert.ok(svgOut.svg.includes('layer-construction'), 'SVG export must include construction layer for symmetry axis');
+  assert.ok(svgOut.svg.includes('data-constraint-type="SYMMETRIC"'), 'SVG export must render SYMMETRIC glyphs');
+
+  // 6. Live soft-pull dragging on an unconstrained mirrored line drags its symmetric twin across the axis
+  const dragDoc = createEmptyDocument('mirror-drag');
+  const da1 = addPoint(dragDoc, 0, -50, true);
+  const da2 = addPoint(dragDoc, 0, 50, true);
+  const dAxis = addLine(dragDoc, da1, da2);
+  addConstraintRecord(dragDoc, 'FIXED', [], { points: [da1], fixedPos: { x: 0, y: -50 } });
+  addConstraintRecord(dragDoc, 'FIXED', [], { points: [da2], fixedPos: { x: 0, y: 50 } });
+  const dp1 = addPoint(dragDoc, 20, 10);
+  const dp2 = addPoint(dragDoc, 40, 30);
+  const dLine = addLine(dragDoc, dp1, dp2);
+  const dMirror = mirrorSketchEntities(dragDoc, {
+    entityIds: [dLine.id],
+    axisLineId: dAxis.id,
+    createSymmetryConstraints: true,
+  });
+  assert.equal(dMirror.ok, true);
+  const mLine = dMirror.doc.entities[dMirror.mirroredEntityIds[0]] as LineEntity;
+  const dragged = solveDocument(dMirror.doc, {
+    maxIterations: 35,
+    softPulls: [{ pointId: dp2, x: 55, y: 45, weight: 0.1 }],
+  });
+  assert.ok(
+    Math.abs(dragged.points[dp2].x + dragged.points[mLine.p2].x) < 1e-3 &&
+      Math.abs(dragged.points[dp2].y - dragged.points[mLine.p2].y) < 1e-3,
+    'Dragging source vertex must keep mirrored twin exactly symmetric across x=0'
+  );
+
+  // 7. Quick construction axis creation helper & manual SYMMETRIC shortcut Y
+  const quickRes = createQuickMirrorAxis(dragDoc, 'VERTICAL', [dLine.id]);
+  assert.equal(quickRes.doc.entities[quickRes.axisLineId].construction, true);
+  assert.equal(
+    resolveKeyboardShortcut('y', dMirror.doc, [dAxis.id], [dp1, mLine.p1]).kind,
+    'CONSTRAINT'
+  );
+});
+
+test('Marquee box selection supports dual-mode WINDOW (containment) and CROSSING (intersection) for LINE, CIRCLE, and ARC', () => {
+  const doc = createEmptyDocument('marquee-test');
+
+  // Horizontal line L1: (0, 0) -> (100, 0)
+  const p1 = addPoint(doc, 0, 0);
+  const p2 = addPoint(doc, 100, 0);
+  const l1 = addLine(doc, p1, p2);
+
+  // Small vertical line L2: (20, 10) -> (20, 40)
+  const p3 = addPoint(doc, 20, 10);
+  const p4 = addPoint(doc, 20, 40);
+  const l2 = addLine(doc, p3, p4);
+
+  // Small circle C1 at (50, 25), R=10 -> bounds [40, 60] x [15, 35]
+  const c1 = addCircle(doc, addPoint(doc, 50, 25), 10);
+
+  // Large circle C2 at (200, 200), R=80 -> hollow center around (200, 200)
+  const c2 = addCircle(doc, addPoint(doc, 200, 200), 80);
+
+  // Quarter ARC A1 centered at (0, 100), R=20, from (20, 100) to (0, 120), ccw=true -> bounds [0, 20] x [100, 120]
+  const ac = addPoint(doc, 0, 100);
+  const ap1 = addPoint(doc, 20, 100);
+  const ap2 = addPoint(doc, 0, 120);
+  const a1 = addArc(doc, ac, ap1, ap2, 20, true);
+
+  // 1. Left-to-Right (WINDOW): box [10, 65] x [5, 45] fully encloses L2 and C1, but NOT L1 (endpoints at x=0,100)
+  const win1 = computeEntitiesInMarquee(doc, { x: 10, y: 45 }, { x: 65, y: 5 });
+  assert.equal(win1.mode, 'WINDOW');
+  assert.deepEqual(win1.entityIds.sort(), [c1.id, l2.id].sort());
+
+  // 2. Right-to-Left (CROSSING): box [65, 10] x [-5, 25] crosses L1 (middle of segment!), L2, and C1
+  const cross1 = computeEntitiesInMarquee(doc, { x: 65, y: 25 }, { x: 10, y: -5 });
+  assert.equal(cross1.mode, 'CROSSING');
+  assert.deepEqual(cross1.entityIds.sort(), [c1.id, l1.id, l2.id].sort());
+
+  // 3. CROSSING box strictly inside the hollow interior of large circle C2 must NOT select C2!
+  const hollowBox = computeEntitiesInMarquee(doc, { x: 210, y: 210 }, { x: 190, y: 190 });
+  assert.equal(hollowBox.mode, 'CROSSING');
+  assert.deepEqual(hollowBox.entityIds, []);
+
+  // 4. CROSSING box touching C2's circumference DOES select C2
+  const touchC2 = computeEntitiesInMarquee(doc, { x: 290, y: 210 }, { x: 270, y: 190 });
+  assert.equal(touchC2.mode, 'CROSSING');
+  assert.deepEqual(touchC2.entityIds, [c2.id]);
+
+  // 5. ARC exact WINDOW containment vs CROSSING intersection
+  const arcWinTight = computeEntitiesInMarquee(doc, { x: -1, y: 121 }, { x: 21, y: 99 });
+  assert.equal(arcWinTight.mode, 'WINDOW');
+  assert.deepEqual(arcWinTight.entityIds, [a1.id]);
+
+  // Box intersecting only the middle curve of A1 (around 45°: (14.14, 114.14)), containing neither endpoint
+  const arcCrossMid = computeEntitiesInMarquee(doc, { x: 18, y: 118 }, { x: 10, y: 110 });
+  assert.equal(arcCrossMid.mode, 'CROSSING');
+  assert.deepEqual(arcCrossMid.entityIds, [a1.id]);
+
+  // Box near center (0, 100) that does NOT touch the swept arc at R=20
+  const arcMiss = computeEntitiesInMarquee(doc, { x: 8, y: 108 }, { x: -5, y: 95 });
+  assert.equal(arcMiss.mode, 'CROSSING');
+  assert.deepEqual(arcMiss.entityIds, []);
+
+  // 6. excludeEntityIds (used by Mirror mode to keep symmetry axis out of source selection)
+  const excluded = computeEntitiesInMarquee(
+    doc,
+    { x: 65, y: 25 },
+    { x: 10, y: -5 },
+    { excludeEntityIds: [l1.id] }
+  );
+  assert.deepEqual(excluded.entityIds.sort(), [c1.id, l2.id].sort());
+
+  // 7. Additive Shift merge deduplicates cleanly
+  assert.deepEqual(mergeBoxSelection([l1.id, l2.id], [l2.id, c1.id], true), [l1.id, l2.id, c1.id]);
+  assert.deepEqual(mergeBoxSelection([l1.id, l2.id], [c1.id], false), [c1.id]);
+});
+
+test('Entity Grouping binds entities into a logical unit for selection, rigid dragging, expand-to-edit, deletion pruning, and persistence', () => {
+  const doc = createEmptyDocument('group-kernel-test');
+  const p1 = addPoint(doc, 0, 0);
+  const p2 = addPoint(doc, 40, 0);
+  const p3 = addPoint(doc, 40, 30);
+  const l1 = addLine(doc, p1, p2);
+  const l2 = addLine(doc, p2, p3);
+  const pc = addPoint(doc, 20, 15);
+  const c1 = addCircle(doc, pc, 8);
+  const q1 = addPoint(doc, 100, 0);
+  const q2 = addPoint(doc, 130, 0);
+  const lOut = addLine(doc, q1, q2);
+
+  // 1. Validation: cannot create a group from fewer than 2 entities
+  assert.equal(canCreateGroupFromSelection(doc, [l1.id]), false);
+  assert.equal(createEntityGroup(doc, [l1.id]).ok, false);
+  assert.equal(canCreateGroupFromSelection(doc, [l1.id, l2.id, c1.id]), true);
+
+  // 2. Create group G1 from [L1, L2, C1]
+  const created = createEntityGroup(doc, [l1.id, l2.id, c1.id]);
+  assert.equal(created.ok, true, created.error);
+  const g1 = created.group!;
+  assert.equal(g1.id, 'G1');
+  assert.equal(g1.name, '编组 1');
+  assert.deepEqual(g1.entityIds, [l1.id, l2.id, c1.id]);
+  assert.equal(canCreateGroupFromSelection(created.doc, [l1.id, l2.id, c1.id]), false, 'Identical single-group selection should not allow duplicate grouping');
+  assert.equal(findGroupForEntity(created.doc, c1.id)?.id, 'G1');
+  assert.equal(findGroupForEntity(created.doc, lOut.id), null);
+
+  // 3. Unit selection: clicking or box-selecting ANY member outside edit mode selects the entire group
+  const unitClick = toggleEntityWithGroupAwareness(created.doc, [], l1.id, false, null);
+  assert.deepEqual(unitClick, [l1.id, l2.id, c1.id]);
+  const unitShiftOff = toggleEntityWithGroupAwareness(created.doc, unitClick, c1.id, true, null);
+  assert.deepEqual(unitShiftOff, [], 'Shift-clicking any member of an already-selected group deselects the whole group');
+  const boxExpanded = expandSelectionByGroups(created.doc, [l2.id, lOut.id], null);
+  assert.deepEqual(boxExpanded.sort(), [c1.id, l1.id, l2.id, lOut.id].sort());
+
+  // 4. Expand-to-edit mode: inside editingGroupId='G1', members select individually without pulling in siblings!
+  const editClick = toggleEntityWithGroupAwareness(created.doc, [], c1.id, false, g1.id);
+  assert.deepEqual(editClick, [c1.id]);
+  const editBox = expandSelectionByGroups(created.doc, [l1.id], g1.id);
+  assert.deepEqual(editBox, [l1.id]);
+
+  // 5. Rigid unit movement: dragging all unique points of G1 by (+25, -10) shifts L1, L2, C1 in exact lockstep while lOut stays fixed
+  const dragPids = collectDragPointIdsForEntities(created.doc, g1.entityIds);
+  assert.deepEqual(dragPids.sort(), [p1, p2, p3, pc].sort());
+  const moved = solveDocument(created.doc, {
+    maxIterations: 25,
+    softPulls: dragPids.map((pid) => ({
+      pointId: pid,
+      x: created.doc.points[pid].x + 25,
+      y: created.doc.points[pid].y - 10,
+      weight: 0.08,
+    })),
+  });
+  assert.ok(Math.hypot(moved.points[p1].x - 25, moved.points[p1].y - -10) < 1e-3);
+  assert.ok(Math.hypot(moved.points[p2].x - 65, moved.points[p2].y - -10) < 1e-3);
+  assert.ok(Math.hypot(moved.points[p3].x - 65, moved.points[p3].y - 20) < 1e-3);
+  assert.ok(Math.hypot(moved.points[pc].x - 45, moved.points[pc].y - 5) < 1e-3);
+  assert.ok(Math.hypot(moved.points[q1].x - 100, moved.points[q1].y - 0) < 1e-5, 'Ungrouped entity outside G1 must not move');
+
+  // 6. Group bounds cover line endpoints AND circle radius cleanly
+  const bounds = computeGroupBounds(created.doc, g1.id)!;
+  assert.equal(bounds.minX, 0);
+  assert.equal(bounds.maxX, 40);
+  assert.equal(bounds.minY, 0);
+  assert.equal(bounds.maxY, 30);
+
+  // 7. Rename group & persistence round-trip (.ecut.json + autosave)
+  const renamed = renameEntityGroup(created.doc, g1.id, '定位孔组件');
+  assert.equal(renamed.ok, true);
+  assert.equal(renamed.doc.groups?.G1.name, '定位孔组件');
+  const serialized = serializeProjectFile(renamed.doc);
+  const parsed = parseProjectFile(serialized);
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.equal(parsed.doc.groups?.G1.name, '定位孔组件');
+    assert.deepEqual(parsed.doc.groups?.G1.entityIds, [l1.id, l2.id, c1.id]);
+  }
+
+  // 8. Deleting one member shrinks the group; deleting a second (< 2 remaining) auto-dissolves the group
+  const afterDel1 = deleteEntitiesFromDoc(renamed.doc, [c1.id]);
+  assert.deepEqual(afterDel1.groups?.G1.entityIds, [l1.id, l2.id]);
+  const afterDel2 = deleteEntitiesFromDoc(afterDel1, [l2.id]);
+  assert.equal(afterDel2.groups, undefined, 'Group with < 2 remaining members must auto-dissolve');
+
+  // 9. Ungroup dissolves group while keeping all entities intact
+  const ungrouped = ungroupByEntityIds(renamed.doc, [l1.id]);
+  assert.equal(ungrouped.ok, true);
+  assert.equal(ungrouped.doc.groups, undefined);
+  assert.equal(Object.keys(ungrouped.doc.entities).length, 4, 'Ungroup must preserve all 4 entities');
+});
+
+import {
+  createRectangularArray,
+  suggestArraySpacing,
+  updateRectangularArraySpacing,
+  validateRectangularArrayParams,
+} from './arrayOps';
+
+test('Rectangular Matrix Array clones LINE/CIRCLE/ARC with rank-safe OFFSET+EQUAL constraints, live parametric sync, spacing updates, and persistence', () => {
+  // 1. Build a rank-clean fully-constrained source profile combining a LINE, an ARC sharing endpoint p2, and a CIRCLE
+  const doc = createEmptyDocument('matrix-array-test');
+  const p1 = addPoint(doc, 0, 0, true);
+  const p2 = addPoint(doc, 20, 0);
+  const l1 = addLine(doc, p1, p2);
+  addConstraintRecord(doc, 'FIXED', [], { points: [p1], fixedPos: { x: 0, y: 0 } });
+  addConstraintRecord(doc, 'HORIZONTAL', [l1.id]);
+
+  // Arc sharing p2=(20,0) as p2, centered at (12,6), p1 at (22,6), R=10 (|p2-ac|=hypot(8,-6)=10, transverse to y=0)
+  const ac = addPoint(doc, 12, 6, true);
+  const ap1 = addPoint(doc, 22, 6, true);
+  const arc = addArc(doc, ac, ap1, p2, 10, false);
+  addConstraintRecord(doc, 'FIXED', [], { points: [ac], fixedPos: { x: 12, y: 6 } });
+  addConstraintRecord(doc, 'FIXED', [], { points: [ap1], fixedPos: { x: 22, y: 6 } });
+
+  // Mounting hole circle at (10, 10), R = 5 (D = 10)
+  const cc = addPoint(doc, 10, 10, true);
+  const hole = addCircle(doc, cc, 5);
+  addConstraintRecord(doc, 'FIXED', [], { points: [cc], fixedPos: { x: 10, y: 10 } });
+  const diaDim = addConstraintRecord(doc, 'DIAMETER', [hole.id], { value: 10 });
+
+  const beforeSolve = solveDocument(doc);
+  assert.equal(beforeSolve.status, 'FULLY_CONSTRAINED');
+  assert.equal(beforeSolve.dof, 0, 'Source profile must start with DOF = 0');
+
+  // 2. Suggested spacing and validation guardrails
+  const suggested = suggestArraySpacing(doc, [l1.id, arc.id, hole.id]);
+  assert.ok(suggested.colSpacing >= 35, `Expected sensible X spacing >= 35, got ${suggested.colSpacing}`);
+  assert.ok(suggested.rowSpacing >= 25, `Expected sensible Y spacing >= 25, got ${suggested.rowSpacing}`);
+
+  assert.equal(
+    validateRectangularArrayParams(doc, {
+      entityIds: [l1.id],
+      rows: 1,
+      cols: 1,
+      colSpacing: 30,
+      rowSpacing: 30,
+    }).ok,
+    false,
+    '1x1 array must be rejected'
+  );
+  assert.equal(
+    validateRectangularArrayParams(doc, {
+      entityIds: [l1.id],
+      rows: 9,
+      cols: 2,
+      colSpacing: 30,
+      rowSpacing: 30,
+    }).ok,
+    false,
+    'Dimension > MAX_ARRAY_DIM must be rejected'
+  );
+
+  // 3. Execute 2x3 Rectangular Matrix Array (X=50, Y=40) with parametric OFFSET + EQUAL constraints
+  const arr = createRectangularArray(doc, {
+    entityIds: [l1.id, arc.id, hole.id],
+    rows: 2,
+    cols: 3,
+    colSpacing: 50,
+    rowSpacing: 40,
+    createConstraints: true,
+  });
+  assert.equal(arr.ok, true, arr.error);
+  assert.equal(arr.totalInstanceCount, 6);
+  assert.equal(arr.sourceEntityIds.length, 3);
+  assert.equal(arr.clonedEntityIds.length, 15, '5 cloned cells × 3 entities = 15 cloned entities');
+  assert.equal(arr.equalConstraintIds.length, 5, '5 cloned circles -> 5 EQUAL constraints');
+  assert.equal(arr.offsetConstraintIds.length, 25, '5 cells × 5 unique points -> 25 OFFSET constraints');
+
+  // Verify Array Combination metadata in groups
+  assert.ok(arr.group, 'Array combination EntityGroup must be created');
+  assert.equal(arr.group!.entityIds.length, 18, '3 source + 15 cloned = 18 group members');
+  assert.equal(arr.group!.arrayMeta?.kind, 'RECTANGULAR');
+  assert.equal(arr.group!.arrayMeta?.rows, 2);
+  assert.equal(arr.group!.arrayMeta?.cols, 3);
+  assert.equal(arr.group!.arrayMeta?.colSpacing, 50);
+  assert.equal(arr.group!.arrayMeta?.rowSpacing, 40);
+
+  // 4. Exact Jacobian rank safety: 0 redundant rows and preserved DOF = 0 (NOT OVER_CONSTRAINED!)
+  const afterSolve = solveDocument(arr.doc);
+  assert.equal(afterSolve.converged, true, 'Arrayed sketch must converge cleanly');
+  assert.ok(afterSolve.maxResidual < 1e-4, `Expected near-zero residual, got ${afterSolve.maxResidual}`);
+  assert.equal(
+    afterSolve.status,
+    'FULLY_CONSTRAINED',
+    `Expected FULLY_CONSTRAINED (0 redundant rows), got ${afterSolve.status}`
+  );
+  assert.equal(afterSolve.dof, beforeSolve.dof, 'Parametric array must preserve exact DOF');
+
+  // 5. Verify exact coordinates of cloned cell (row=1, col=2) => dx=+100, dy=+40
+  const clonedCircles = arr.clonedEntityIds
+    .map((id) => arr.doc.entities[id])
+    .filter((e): e is CircleEntity => Boolean(e && e.type === 'CIRCLE'));
+  assert.equal(clonedCircles.length, 5);
+  const farCircle = clonedCircles.find((c) => {
+    const pt = arr.doc.points[c.center];
+    return Math.hypot(pt.x - 110, pt.y - 50) < 1e-3;
+  });
+  assert.ok(farCircle, 'Expected cloned circle at (10+100, 10+40) = (110, 50)');
+
+  // 6. Parametric propagation: editing source circle diameter 10 -> 14 updates ALL 5 cloned circles!
+  const resized = validateDimensionValueChange(arr.doc, diaDim.id, 14);
+  assert.equal(resized.ok, true, resized.error);
+  for (const cid of arr.clonedEntityIds) {
+    const ent = resized.solvedDoc!.entities[cid];
+    if (ent.type === 'CIRCLE') {
+      assert.ok(
+        Math.abs(ent.radius - 7) < 1e-3,
+        `Cloned circle ${cid} must resize to R=7, got ${ent.radius}`
+      );
+    }
+  }
+
+  // 7. Live spacing update via updateRectangularArraySpacing: X 50->70, Y 40->-30
+  const respaced = updateRectangularArraySpacing(resized.solvedDoc!, arr.group!.id, 70, -30);
+  assert.equal(respaced.ok, true, respaced.error);
+  assert.equal(respaced.group!.arrayMeta?.colSpacing, 70);
+  assert.equal(respaced.group!.arrayMeta?.rowSpacing, -30);
+  const farPtAfter = respaced.doc.points[farCircle!.center];
+  assert.ok(
+    Math.hypot(farPtAfter.x - 150, farPtAfter.y - -20) < 1e-2,
+    `Expected cell (1,2) circle center at (150, -20), got (${farPtAfter.x}, ${farPtAfter.y})`
+  );
+  const respacedSolve = solveDocument(respaced.doc);
+  assert.equal(respacedSolve.status, 'FULLY_CONSTRAINED');
+
+  // 8. Under-constrained drag propagation: dragging an unconstrained source circle moves all cloned cells in lockstep
+  const dragDoc = createEmptyDocument('array-drag-test');
+  const dCenter = addPoint(dragDoc, 0, 0);
+  const dCircle = addCircle(dragDoc, dCenter, 8);
+  const dragArr = createRectangularArray(dragDoc, {
+    entityIds: [dCircle.id],
+    rows: 2,
+    cols: 2,
+    colSpacing: 30,
+    rowSpacing: 25,
+    createConstraints: true,
+  });
+  assert.equal(dragArr.ok, true);
+  assert.equal(solveDocument(dragArr.doc).dof, solveDocument(dragDoc).dof, 'DOF must stay 3');
+  const dragged = solveDocument(dragArr.doc, {
+    maxIterations: 30,
+    softPulls: [{ pointId: dCenter, x: 15, y: -10, weight: 0.1 }],
+  });
+  const c11 = dragArr.clonedEntityIds
+    .map((id) => dragArr.doc.entities[id] as CircleEntity)
+    .find((c) => Math.hypot(dragArr.doc.points[c.center].x - 30, dragArr.doc.points[c.center].y - 25) < 1e-3)!;
+  assert.ok(
+    Math.hypot(dragged.points[c11.center].x - 45, dragged.points[c11.center].y - 15) < 1e-2,
+    'Dragging source circle by (+15, -10) must move cell (1,1) to (45, 15)'
+  );
+
+  // 9. Lossless .ecut.json round-trip preserves OFFSET constraints and arrayMeta
+  const serialized = serializeProjectFile(respaced.doc);
+  const parsed = parseProjectFile(serialized);
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    const grp = parsed.doc.groups?.[arr.group!.id];
+    assert.ok(grp?.arrayMeta, 'arrayMeta must survive .ecut.json serialization round-trip');
+    assert.equal(grp!.arrayMeta!.colSpacing, 70);
+    assert.equal(grp!.arrayMeta!.rowSpacing, -30);
+    const offsetConstraints = Object.values(parsed.doc.constraints).filter((c) => c.type === 'OFFSET');
+    assert.equal(offsetConstraints.length, 25);
+    assert.ok(offsetConstraints.every((c) => c.offsetVec && c.arrayCell));
+  }
+
+  // 10. Deleting a cloned entity prunes arrayMeta cleanly; ungrouping preserves all entities & OFFSET constraints
+  const afterDel = deleteEntitiesFromDoc(respaced.doc, [farCircle!.id]);
+  assert.equal(afterDel.groups?.[arr.group!.id]?.entityIds.includes(farCircle!.id), false);
+  const ungroupedArr = ungroupByEntityIds(respaced.doc, [l1.id]);
+  assert.equal(ungroupedArr.ok, true);
+  assert.equal(ungroupedArr.doc.groups, undefined);
+  assert.equal(Object.keys(ungroupedArr.doc.entities).length, 18);
+  assert.equal(
+    Object.values(ungroupedArr.doc.constraints).filter((c) => c.type === 'OFFSET').length,
+    25,
+    'Dissolving array combination must keep OFFSET constraints intact'
+  );
+});
+
+import {
+  AUX_LAYER_ID,
+  CENTER_LAYER_ID,
+  DEFAULT_LAYER_ID,
+  assignEntitiesToLayer,
+  createLayer,
+  deleteLayer,
+  getActiveLayerId,
+  getDocumentLayers,
+  getDocumentLayersMap,
+  getEntityLayer,
+  getHiddenAndLockedEntityCounts,
+  getLayerEntityCounts,
+  isConstraintVisibleByLayers,
+  isEntityLocked,
+  isEntityVisible,
+  isPointLocked,
+  isPointVisible,
+  setActiveLayer,
+  toggleLayerLock,
+  toggleLayerVisibility,
+  updateLayer,
+} from './layers';
+
+test('Layer system: default layers, custom CRUD, entity assignment, visibility/lock semantics, marquee/SVG filtering, and lossless persistence', () => {
+  // 1. Default engineering layers (0 轮廓线, CENTER 中心线, AUX 辅助线) & hydration for legacy/DXF docs
+  const bracket = buildParametricBracket();
+  const initLayers = getDocumentLayers(bracket);
+  assert.equal(initLayers.length, 3);
+  assert.deepEqual(
+    initLayers.map((l) => l.id),
+    [DEFAULT_LAYER_ID, CENTER_LAYER_ID, AUX_LAYER_ID]
+  );
+  assert.equal(getActiveLayerId(bracket), DEFAULT_LAYER_ID);
+
+  // Legacy doc without `layers` field + an imported DXF layer name 'CUT_PROFILE'
+  const legacyDoc = createEmptyDocument('legacy-dxf');
+  delete legacyDoc.layers;
+  delete legacyDoc.activeLayerId;
+  const lp1 = addPoint(legacyDoc, 0, 0);
+  const lp2 = addPoint(legacyDoc, 50, 0);
+  const dxfLine = addLine(legacyDoc, lp1, lp2, 'CUT_PROFILE');
+  const hydratedMap = getDocumentLayersMap(legacyDoc);
+  assert.ok(hydratedMap[DEFAULT_LAYER_ID]);
+  assert.ok(hydratedMap['CUT_PROFILE'], 'External DXF layer name should be auto-hydrated');
+  assert.equal(getEntityLayer(legacyDoc, dxfLine.id).id, 'CUT_PROFILE');
+
+  // 2. Create custom layer + reject empty & duplicate names
+  assert.equal(createLayer(bracket, { name: '   ' }).ok, false, 'Empty layer name must be rejected');
+  assert.equal(createLayer(bracket, { name: '中心线' }).ok, false, 'Duplicate layer name must be rejected');
+
+  const created = createLayer(bracket, {
+    name: '工艺基准',
+    color: '#059669',
+    lineStyle: 'DASHED',
+  });
+  assert.equal(created.ok, true, created.error);
+  assert.ok(created.layer);
+  const customId = created.layer!.id;
+  assert.equal(created.layer!.name, '工艺基准');
+  assert.equal(created.layer!.color, '#059669');
+  assert.equal(created.layer!.lineStyle, 'DASHED');
+  assert.equal(getDocumentLayers(created.doc).length, 4);
+
+  // Update layer (rename + restyle + reject duplicate rename)
+  assert.equal(updateLayer(created.doc, customId, { name: '轮廓线' }).ok, false);
+  const updated = updateLayer(created.doc, customId, {
+    name: '加工基准线',
+    color: '#0284C7',
+    lineStyle: 'DOTTED',
+  });
+  assert.equal(updated.ok, true, updated.error);
+  assert.equal(updated.layer!.name, '加工基准线');
+  assert.equal(updated.layer!.color, '#0284C7');
+  assert.equal(updated.layer!.lineStyle, 'DOTTED');
+
+  // Set active layer
+  const activated = setActiveLayer(updated.doc, CENTER_LAYER_ID);
+  assert.equal(activated.ok, true);
+  assert.equal(getActiveLayerId(activated.doc), CENTER_LAYER_ID);
+
+  // 3. Assign entities to CENTER and custom layer & check counts
+  const assignedCenter = assignEntitiesToLayer(activated.doc, ['C1', 'C2'], CENTER_LAYER_ID);
+  assert.equal(assignedCenter.ok, true, assignedCenter.error);
+  assert.deepEqual(assignedCenter.movedIds, ['C1', 'C2']);
+  assert.equal(assignedCenter.doc.entities['C1'].layer, CENTER_LAYER_ID);
+  assert.equal(assignedCenter.doc.entities['C2'].layer, CENTER_LAYER_ID);
+
+  const assignedCustom = assignEntitiesToLayer(assignedCenter.doc, ['L1'], customId);
+  assert.equal(assignedCustom.ok, true);
+  const counts = getLayerEntityCounts(assignedCustom.doc);
+  assert.equal(counts[CENTER_LAYER_ID], 2);
+  assert.equal(counts[customId], 1);
+  assert.equal(counts[DEFAULT_LAYER_ID], Object.keys(bracket.entities).length - 3);
+
+  // 4. Visibility toggle: hides entities, hidden-only points, hidden constraints, marquee selection, and SVG export
+  const hiddenCenter = toggleLayerVisibility(assignedCustom.doc, CENTER_LAYER_ID);
+  assert.equal(hiddenCenter.ok, true);
+  assert.equal(isEntityVisible(hiddenCenter.doc, 'C1'), false);
+  assert.equal(isEntityVisible(hiddenCenter.doc, 'C2'), false);
+  assert.equal(isEntityVisible(hiddenCenter.doc, 'L1'), true);
+  // Circle centers PC1 / PC2 belong only to hidden circles -> hidden!
+  const c1CenterId = (hiddenCenter.doc.entities['C1'] as CircleEntity).center;
+  assert.equal(isPointVisible(hiddenCenter.doc, c1CenterId), false);
+  // L1 endpoints remain visible
+  const l1Entity = hiddenCenter.doc.entities['L1'] as LineEntity;
+  assert.equal(isPointVisible(hiddenCenter.doc, l1Entity.p1), true);
+  // Diameter constraint on C1 AND point-to-point locating distance referencing C1's hidden center are both hidden;
+  // distance constraint on L1 remains visible
+  const c1DiaConstraint = Object.values(hiddenCenter.doc.constraints).find(
+    (c) => c.type === 'DIAMETER' && c.entities.includes('C1')
+  )!;
+  const c1CenterDistConstraint = Object.values(hiddenCenter.doc.constraints).find(
+    (c) => c.type === 'DISTANCE' && (c.points ?? []).includes(c1CenterId)
+  )!;
+  const l1DistConstraint = Object.values(hiddenCenter.doc.constraints).find(
+    (c) => c.type === 'DISTANCE' && c.entities.includes('L1')
+  )!;
+  assert.equal(isConstraintVisibleByLayers(hiddenCenter.doc, c1DiaConstraint), false);
+  assert.equal(
+    isConstraintVisibleByLayers(hiddenCenter.doc, c1CenterDistConstraint),
+    false,
+    'Point-to-point dimension referencing a hidden circle center must also hide'
+  );
+  assert.equal(isConstraintVisibleByLayers(hiddenCenter.doc, l1DistConstraint), true);
+  assert.deepEqual(getHiddenAndLockedEntityCounts(hiddenCenter.doc), {
+    hiddenCount: 2,
+    lockedCount: 0,
+  });
+
+  // Solver preserves full parametric topology (DOF stays 0 even when layers are hidden!)
+  const solvedWhileHidden = solveDocument(hiddenCenter.doc);
+  assert.equal(solvedWhileHidden.dof, 0);
+
+  // Marquee selection across entire sketch excludes hidden C1/C2
+  const marqueeHidden = computeEntitiesInMarquee(
+    hiddenCenter.doc,
+    { x: 500, y: 500 },
+    { x: -500, y: -500 }
+  );
+  assert.equal(marqueeHidden.entityIds.includes('C1'), false);
+  assert.equal(marqueeHidden.entityIds.includes('C2'), false);
+  assert.equal(marqueeHidden.entityIds.includes('L1'), true);
+
+  // SVG export omits hidden C1/C2 while styling visible custom layer L1 with its color & dasharray
+  const svgWhileHidden = exportDocumentToSVG(hiddenCenter.doc, solvedWhileHidden);
+  assert.equal(svgWhileHidden.svg.includes('id="entity-C1"'), false, 'Hidden layer entity must not appear in SVG');
+  assert.equal(svgWhileHidden.svg.includes('id="entity-C2"'), false);
+  assert.ok(svgWhileHidden.svg.includes('id="entity-L1"'));
+  assert.ok(svgWhileHidden.svg.includes(`data-cad-layer="${customId}"`));
+  assert.ok(svgWhileHidden.svg.includes('stroke="#0284C7"'));
+  assert.ok(svgWhileHidden.svg.includes('stroke-dasharray="2 3.5"'));
+
+  // Show CENTER again -> SVG now includes C1 with red centerline styling
+  const shownCenter = toggleLayerVisibility(hiddenCenter.doc, CENTER_LAYER_ID);
+  const svgShown = exportDocumentToSVG(shownCenter.doc, solveDocument(shownCenter.doc));
+  assert.ok(svgShown.svg.includes('id="entity-C1"'));
+  assert.ok(svgShown.svg.includes(`data-cad-layer="${CENTER_LAYER_ID}"`));
+  assert.ok(svgShown.svg.includes('stroke="#DC2626"'));
+  assert.ok(svgShown.svg.includes('stroke-dasharray="14 4 3 4"'));
+
+  // 5. Lock semantics: visible, protected from marquee (excludeLocked), reassignment, point drag, and layer deletion
+  const lockedCenter = toggleLayerLock(shownCenter.doc, CENTER_LAYER_ID);
+  assert.equal(lockedCenter.ok, true);
+  assert.equal(isEntityVisible(lockedCenter.doc, 'C1'), true);
+  assert.equal(isEntityLocked(lockedCenter.doc, 'C1'), true);
+  assert.equal(isPointLocked(lockedCenter.doc, c1CenterId), true);
+  assert.equal(isPointLocked(lockedCenter.doc, l1Entity.p1), false);
+  assert.deepEqual(getHiddenAndLockedEntityCounts(lockedCenter.doc), {
+    hiddenCount: 0,
+    lockedCount: 2,
+  });
+
+  // Marquee with excludeLocked=true skips locked C1/C2; without excludeLocked includes them
+  const marqueeNoLocked = computeEntitiesInMarquee(
+    lockedCenter.doc,
+    { x: 500, y: 500 },
+    { x: -500, y: -500 },
+    { excludeLocked: true }
+  );
+  assert.equal(marqueeNoLocked.entityIds.includes('C1'), false);
+  assert.equal(marqueeNoLocked.entityIds.includes('L1'), true);
+
+  // Reassigning locked entities is blocked; mixed selection skips locked and moves unlocked
+  const blockedAssign = assignEntitiesToLayer(lockedCenter.doc, ['C1'], DEFAULT_LAYER_ID);
+  assert.equal(blockedAssign.ok, false);
+  const blockedIntoLocked = assignEntitiesToLayer(lockedCenter.doc, ['L1'], CENTER_LAYER_ID);
+  assert.equal(blockedIntoLocked.ok, false);
+  const mixedAssign = assignEntitiesToLayer(lockedCenter.doc, ['C1', 'L1'], AUX_LAYER_ID);
+  assert.equal(mixedAssign.ok, true);
+  assert.deepEqual(mixedAssign.movedIds, ['L1']);
+  assert.deepEqual(mixedAssign.skippedLockedIds, ['C1']);
+
+  // Deleting default layer '0' or a locked layer is blocked
+  assert.equal(deleteLayer(mixedAssign.doc, DEFAULT_LAYER_ID).ok, false);
+  assert.equal(deleteLayer(mixedAssign.doc, CENTER_LAYER_ID).ok, false);
+
+  // Deleting an unlocked custom layer migrates its members back to '0' and resets activeLayerId if needed
+  const assignBackCustom = assignEntitiesToLayer(mixedAssign.doc, ['L1'], customId).doc;
+  const setCustomActive = setActiveLayer(assignBackCustom, customId).doc;
+  const deletedCustom = deleteLayer(setCustomActive, customId);
+  assert.equal(deletedCustom.ok, true, deletedCustom.error);
+  assert.equal(deletedCustom.reassignedCount, 1);
+  assert.equal(deletedCustom.doc.entities['L1'].layer, DEFAULT_LAYER_ID);
+  assert.equal(getActiveLayerId(deletedCustom.doc), DEFAULT_LAYER_ID);
+
+  // 6. Lossless .ecut.json round-trip preserves custom layers, visibility/lock flags, activeLayerId, and entity.layer
+  const withCustomForSave = createLayer(lockedCenter.doc, {
+    name: '焊接标注层',
+    color: '#D97706',
+    lineStyle: 'DASHED',
+  }).doc;
+  const serialized = serializeProjectFile(withCustomForSave);
+  const parsed = parseProjectFile(serialized);
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.equal(parsed.doc.activeLayerId, CENTER_LAYER_ID);
+    assert.equal(parsed.doc.layers?.[CENTER_LAYER_ID]?.locked, true);
+    assert.equal(parsed.doc.entities['C1'].layer, CENTER_LAYER_ID);
+    const savedCustom = Object.values(parsed.doc.layers ?? {}).find((l) => l.name === '焊接标注层');
+    assert.ok(savedCustom, 'Custom layer must survive .ecut.json round-trip');
+    assert.equal(savedCustom!.color, '#D97706');
+    assert.equal(savedCustom!.lineStyle, 'DASHED');
+  }
+});
+
+import type { ToolMode } from './types';
+import {
+  LEFT_RAIL_TOOL_GUIDES,
+  TOOL_GUIDE_GROUPS,
+  getAdjacentToolGuideId,
+  getToolGuideById,
+} from './toolGuideData';
+
+test('Left ToolRail guide dataset covers every ToolMode and bottom edit action with exact shortcuts and wrap-around navigation', () => {
+  // 1. All 13 interactive ToolModes + 3 bottom edit controls = 16 total entries
+  assert.equal(LEFT_RAIL_TOOL_GUIDES.length, 16);
+  const allToolModes = Object.keys(TOOL_SHORTCUTS) as ToolMode[];
+  for (const mode of allToolModes) {
+    const entry = getToolGuideById(mode);
+    assert.ok(entry, `Missing guide entry for ToolMode ${mode}`);
+    assert.equal(entry!.toolMode, mode);
+    assert.equal(entry!.shortcut, TOOL_SHORTCUTS[mode]);
+    assert.ok(entry!.overview.length >= 20, `Overview too short for ${mode}`);
+    assert.ok(entry!.steps.length >= 2, `Expected at least 2 steps for ${mode}`);
+    assert.ok(entry!.constraintNotes.length >= 1, `Expected constraint notes for ${mode}`);
+    assert.ok(entry!.tips.length >= 1, `Expected tips for ${mode}`);
+    assert.ok(entry!.relatedShortcuts.length >= 1, `Expected related shortcuts for ${mode}`);
+  }
+
+  for (const editId of ['UNDO', 'REDO', 'DELETE'] as const) {
+    const entry = getToolGuideById(editId);
+    assert.ok(entry, `Missing bottom edit guide entry ${editId}`);
+    assert.equal(entry!.toolMode, null);
+    assert.equal(entry!.group, 'edit');
+    assert.ok(entry!.steps.length >= 2);
+  }
+
+  // 2. Every group has at least 2 items
+  for (const group of TOOL_GUIDE_GROUPS) {
+    const groupItems = LEFT_RAIL_TOOL_GUIDES.filter((item) => item.group === group.key);
+    assert.ok(groupItems.length >= 2, `Group ${group.key} should contain multiple items`);
+  }
+
+  // 3. Adjacent navigation wraps cleanly at both ends
+  const firstId = LEFT_RAIL_TOOL_GUIDES[0].id;
+  const lastId = LEFT_RAIL_TOOL_GUIDES[LEFT_RAIL_TOOL_GUIDES.length - 1].id;
+  assert.equal(getAdjacentToolGuideId(firstId, 'prev'), lastId);
+  assert.equal(getAdjacentToolGuideId(lastId, 'next'), firstId);
+  assert.equal(getAdjacentToolGuideId('ROTATE', 'next'), 'MIRROR');
+  assert.equal(getAdjacentToolGuideId('MIRROR', 'prev'), 'ROTATE');
+});
+
+
 
 
 

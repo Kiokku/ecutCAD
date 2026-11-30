@@ -10,6 +10,8 @@ import {
   CornerUpRight,
   Combine,
   RotateCw,
+  FlipHorizontal2,
+  LayoutGrid,
   Ruler,
   Undo2,
   Redo2,
@@ -48,6 +50,8 @@ const TOOLS: ToolItem[] = [
   { id: 'CIRCLE', label: '圆', shortLabel: '圆', shortcut: TOOL_SHORTCUTS.CIRCLE, icon: Circle, group: 'draw' },
   { id: 'ARC', label: '圆弧', shortLabel: '圆弧', shortcut: TOOL_SHORTCUTS.ARC, icon: Spline, group: 'draw' },
   { id: 'ROTATE', label: '旋转图元', shortLabel: '旋转', shortcut: TOOL_SHORTCUTS.ROTATE, icon: RotateCw, group: 'modify' },
+  { id: 'MIRROR', label: '镜像图元', shortLabel: '镜像', shortcut: TOOL_SHORTCUTS.MIRROR, icon: FlipHorizontal2, group: 'modify' },
+  { id: 'ARRAY', label: '矩阵阵列', shortLabel: '阵列', shortcut: TOOL_SHORTCUTS.ARRAY, icon: LayoutGrid, group: 'modify' },
   { id: 'CHAMFER', label: '倒角', shortLabel: '倒角', shortcut: TOOL_SHORTCUTS.CHAMFER, icon: Scissors, group: 'modify' },
   { id: 'FILLET', label: '倒圆角', shortLabel: '倒圆角', shortcut: TOOL_SHORTCUTS.FILLET, icon: CornerUpRight, group: 'modify' },
   { id: 'BOOLEAN', label: '布尔运算 (并/交/差)', shortLabel: '布尔', shortcut: TOOL_SHORTCUTS.BOOLEAN, icon: Combine, group: 'modify' },
@@ -79,7 +83,7 @@ export const ToolRail: React.FC<ToolRailProps> = ({
         title={`${item.label} [快捷键 ${item.shortcut}]`}
         data-testid={`tool-${item.id.toLowerCase()}`}
         className={`relative ${
-          compact ? 'w-[50px] h-[38px]' : 'w-[54px] h-[42px]'
+          compact ? 'w-[50px] h-[36px]' : 'w-[54px] h-[38px]'
         } rounded-md flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
           active
             ? 'bg-blue-600 text-white'

@@ -38,6 +38,7 @@
 import { CadDocument, ConstraintType, EntityId, PointId, ToolMode } from './types';
 
 export const ANGLE_FLIP_SHORTCUT = 'I';
+export const CONSTRUCTION_TOGGLE_SHORTCUT = 'U';
 
 export const TOOL_SHORTCUTS: Record<ToolMode, string> = {
   SELECT: 'S',
@@ -47,6 +48,8 @@ export const TOOL_SHORTCUTS: Record<ToolMode, string> = {
   CIRCLE: 'C',
   ARC: 'A',
   ROTATE: 'Q',
+  MIRROR: 'W',
+  ARRAY: 'Z',
   CHAMFER: 'K',
   FILLET: 'F',
   BOOLEAN: 'B',
@@ -62,6 +65,7 @@ export const CONSTRAINT_SHORTCUTS: Partial<Record<ConstraintType, string>> = {
   CONCENTRIC: 'O',
   TANGENT: 'T',
   EQUAL: 'E',
+  SYMMETRIC: 'Y',
   COINCIDENT: 'J',
   FIXED: 'X',
 };
@@ -94,6 +98,8 @@ export function canApplyConstraint(
       );
     case 'EQUAL':
       return ents.length === 2 && (lineCount === 2 || roundCount === 2);
+    case 'SYMMETRIC':
+      return selectedPoints.length === 2 && ents.length === 1 && lineCount === 1;
     case 'COINCIDENT':
       return selectedPoints.length === 2;
     case 'FIXED':
@@ -163,6 +169,10 @@ const CONSTRAINT_HINTS: Record<string, { title: string; detail: string }> = {
   e: {
     title: '快捷键 E：相等约束',
     detail: '请先按住 Shift 选中 2 条直线或 2 个圆/圆弧，再按 E 施加等长/等径约束。',
+  },
+  y: {
+    title: '快捷键 Y：对称约束',
+    detail: '请按住 Shift 选中 2 个顶点与 1 条对称轴直线，再按 Y 施加对称约束；或按 W 使用镜像工具。',
   },
   j: {
     title: '快捷键 J：重合约束',

@@ -8,6 +8,7 @@
  * - PARALLEL / COLLINEAR / EQUAL -> paired markers on both involved entities
  */
 
+import { isConstraintVisibleByLayers } from './layers';
 import { dist, intersectInfiniteLines, normalize, Vec2 } from './math';
 import {
   CadConstraint,
@@ -42,8 +43,10 @@ export interface ConstraintMarker {
 }
 
 function getCategory(type: ConstraintType): MarkerCategory {
-  if (type === 'FIXED' || type === 'COINCIDENT' || type === 'CONCENTRIC') return 'POSITION';
-  if (type === 'TANGENT' || type === 'EQUAL') return 'RELATION';
+  if (type === 'FIXED' || type === 'COINCIDENT' || type === 'CONCENTRIC' || type === 'OFFSET') {
+    return 'POSITION';
+  }
+  if (type === 'TANGENT' || type === 'EQUAL' || type === 'SYMMETRIC') return 'RELATION';
   return 'ORIENTATION';
 }
 
@@ -84,6 +87,7 @@ export function computeConstraintMarkers(doc: CadDocument): ConstraintMarker[] {
   for (const c of Object.values(doc.constraints)) {
     const meta = CONSTRAINT_META[c.type];
     if (meta.isDimensional) continue;
+    if (!isConstraintVisibleByLayers(doc, c)) continue;
 
     const category = getCategory(c.type);
     const tooltip = buildTooltip(c);
@@ -124,6 +128,69 @@ export function computeConstraintMarkers(doc: CadDocument): ConstraintMarker[] {
           entities,
           points,
           tooltip,
+        });
+      }
+      continue;
+    }
+
+    // 2b. SYMMETRIC -> paired markers on both mirrored vertices with cross-axis partner link
+    if (c.type === 'SYMMETRIC' && points.length >= 2) {
+      const p1 = doc.points[points[0]];
+      const p2 = doc.points[points[1]];
+      if (p1 && p2) {
+        const axisLabel = entities[0] ? ` 轴 ${entities[0]}` : '';
+        const symTip = `${meta.label} (${points[0]} ⇹ ${points[1]}${axisLabel})`;
+        markers.push({
+          constraintId: c.id,
+          type: c.type,
+          category,
+          x: p1.x,
+          y: p1.y,
+          anchorKey: `pt:${points[0]}`,
+          partnerPos: { x: p2.x, y: p2.y },
+          entities,
+          points,
+          tooltip: symTip,
+        });
+        if (dist(p1, p2) > 2) {
+          markers.push({
+            constraintId: c.id,
+            type: c.type,
+            category,
+            x: p2.x,
+            y: p2.y,
+            anchorKey: `pt:${points[1]}`,
+            partnerPos: { x: p1.x, y: p1.y },
+            entities,
+            points,
+            tooltip: symTip,
+          });
+        }
+      }
+      continue;
+    }
+
+    // 2c. OFFSET -> place compact position-offset badge on cloned vertex, linking back to source vertex on hover
+    if (c.type === 'OFFSET' && points.length >= 2) {
+      const pSrc = doc.points[points[0]];
+      const pClone = doc.points[points[1]];
+      if (pSrc && pClone) {
+        const dx = c.offsetVec?.dx ?? 0;
+        const dy = c.offsetVec?.dy ?? 0;
+        const dxStr = `${dx >= 0 ? '+' : ''}${dx.toFixed(1)}`;
+        const dyStr = `${dy >= 0 ? '+' : ''}${dy.toFixed(1)}`;
+        const axisSuffix = c.offsetAxis && c.offsetAxis !== 'XY' ? ` [${c.offsetAxis}]` : '';
+        markers.push({
+          constraintId: c.id,
+          type: c.type,
+          category,
+          x: pClone.x,
+          y: pClone.y,
+          anchorKey: `pt:${points[1]}`,
+          partnerPos: { x: pSrc.x, y: pSrc.y },
+          entities,
+          points,
+          tooltip: `${meta.label} (${points[0]}→${points[1]}: ΔX ${dxStr}, ΔY ${dyStr} mm${axisSuffix})`,
         });
       }
       continue;

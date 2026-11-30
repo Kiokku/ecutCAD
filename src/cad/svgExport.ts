@@ -1,5 +1,13 @@
 import { computeConstraintMarkers, ConstraintMarker, MarkerCategory } from './constraintMarkers';
 import { computeDocumentBounds } from './document';
+import {
+  DEFAULT_LAYER_ID,
+  getEntityLayer,
+  isConstraintVisibleByLayers,
+  isEntityVisible,
+  isPointVisible,
+  LAYER_LINE_STYLE_META,
+} from './layers';
 import { computeSegmentAngleGeometry, dist, dot, Vec2 } from './math';
 import {
   ArcEntity,
@@ -113,6 +121,19 @@ function buildConstraintGlyphElements(
       return [
         `<circle cx="${fmt(cx)}" cy="${fmt(cy - 2.6)}" r="1.5" ${strokeAttrs} />`,
         `<path d="M ${fmt(cx)} ${fmt(cy - 1)} L ${fmt(cx)} ${fmt(cy + 4)} M ${fmt(cx - 3.5)} ${fmt(cy + 1.8)} Q ${fmt(cx)} ${fmt(cy + 4.8)} ${fmt(cx + 3.5)} ${fmt(cy + 1.8)}" ${strokeAttrs} />`,
+      ].join('');
+    case 'SYMMETRIC':
+      return [
+        `<line x1="${fmt(cx)}" y1="${fmt(cy - 4.4)}" x2="${fmt(cx)}" y2="${fmt(cy + 4.4)}" fill="none" stroke="${color}" stroke-width="1.2" stroke-dasharray="2 1.5" />`,
+        `<path d="M ${fmt(cx - 4.4)} ${fmt(cy)} L ${fmt(cx - 1.6)} ${fmt(cy - 2.6)} L ${fmt(cx - 1.6)} ${fmt(cy + 2.6)} Z" fill="${color}" />`,
+        `<path d="M ${fmt(cx + 4.4)} ${fmt(cy)} L ${fmt(cx + 1.6)} ${fmt(cy - 2.6)} L ${fmt(cx + 1.6)} ${fmt(cy + 2.6)} Z" fill="${color}" />`,
+      ].join('');
+    case 'OFFSET':
+      return [
+        `<rect x="${fmt(cx - 3.6)}" y="${fmt(cy - 3.6)}" width="2.8" height="2.8" rx="0.5" fill="${color}" />`,
+        `<rect x="${fmt(cx + 0.8)}" y="${fmt(cy - 3.6)}" width="2.8" height="2.8" rx="0.5" ${strokeAttrs} />`,
+        `<rect x="${fmt(cx - 3.6)}" y="${fmt(cy + 0.8)}" width="2.8" height="2.8" rx="0.5" ${strokeAttrs} />`,
+        `<rect x="${fmt(cx + 0.8)}" y="${fmt(cy + 0.8)}" width="2.8" height="2.8" rx="0.5" ${strokeAttrs} />`,
       ].join('');
     default:
       return '';
@@ -281,12 +302,25 @@ export function exportDocumentToSVG(
   let geometryCount = 0;
 
   for (const e of Object.values(doc.entities)) {
+    if (!isEntityVisible(doc, e)) continue;
+    const entLayer = getEntityLayer(doc, e);
     const isFully = solveResult.entityStatus[e.id] === 'FULLY';
-    const stroke = e.construction ? '#64748B' : isFully ? '#0F172A' : '#2563EB';
-    const strokeWidth = e.construction ? '1.25' : '2.1';
-    const dashAttr = e.construction ? ' stroke-dasharray="7 4 2 4"' : '';
+    const isAuxOrCenter = e.construction || entLayer.lineStyle !== 'SOLID';
+    const stroke =
+      entLayer.id !== DEFAULT_LAYER_ID
+        ? entLayer.color
+        : e.construction
+          ? '#64748B'
+          : isFully
+            ? '#0F172A'
+            : '#2563EB';
+    const strokeWidth = (e.construction ? 1.25 : entLayer.lineWidth).toFixed(2);
+    const layerSvgDash = LAYER_LINE_STYLE_META[entLayer.lineStyle].svgDash;
+    const effectiveDash = layerSvgDash || (e.construction ? '7 4 2 4' : '');
+    const dashAttr = effectiveDash ? ` stroke-dasharray="${effectiveDash}"` : '';
     const statusAttr = isFully ? 'FULLY' : 'UNDER';
-    const targetArr = e.construction ? constructionLines : geometryLines;
+    const layerAttr = ` data-cad-layer="${escapeXml(entLayer.id)}"`;
+    const targetArr = isAuxOrCenter ? constructionLines : geometryLines;
 
     if (e.type === 'LINE') {
       const a = doc.points[e.p1];
@@ -295,9 +329,9 @@ export function exportDocumentToSVG(
       const sa = toSvg(a.x, a.y);
       const sb = toSvg(b.x, b.y);
       targetArr.push(
-        `    <line id="entity-${escapeXml(e.id)}" data-entity-id="${escapeXml(e.id)}" data-handle="${escapeXml(e.handle)}" data-entity-type="LINE" data-dof-status="${statusAttr}" x1="${fmt(sa.x)}" y1="${fmt(sa.y)}" x2="${fmt(sb.x)}" y2="${fmt(sb.y)}" stroke="${stroke}" stroke-width="${strokeWidth}" stroke-linecap="round"${dashAttr} />`
+        `    <line id="entity-${escapeXml(e.id)}" data-entity-id="${escapeXml(e.id)}" data-handle="${escapeXml(e.handle)}" data-entity-type="LINE" data-dof-status="${statusAttr}"${layerAttr} x1="${fmt(sa.x)}" y1="${fmt(sa.y)}" x2="${fmt(sb.x)}" y2="${fmt(sb.y)}" stroke="${stroke}" stroke-width="${strokeWidth}" stroke-linecap="round"${dashAttr} />`
       );
-      if (e.construction) constructionCount++;
+      if (isAuxOrCenter) constructionCount++;
       else geometryCount++;
     } else if (e.type === 'CIRCLE') {
       const c = doc.points[e.center];
@@ -305,7 +339,7 @@ export function exportDocumentToSVG(
       const sc = toSvg(c.x, c.y);
       const sr = Math.max(1, e.radius * scale);
       targetArr.push(
-        `    <g id="entity-${escapeXml(e.id)}" data-entity-id="${escapeXml(e.id)}" data-handle="${escapeXml(e.handle)}" data-entity-type="CIRCLE" data-dof-status="${statusAttr}">`
+        `    <g id="entity-${escapeXml(e.id)}" data-entity-id="${escapeXml(e.id)}" data-handle="${escapeXml(e.handle)}" data-entity-type="CIRCLE" data-dof-status="${statusAttr}"${layerAttr}>`
       );
       targetArr.push(
         `      <circle cx="${fmt(sc.x)}" cy="${fmt(sc.y)}" r="${fmt(sr)}" fill="none" stroke="${stroke}" stroke-width="${strokeWidth}"${dashAttr} />`
@@ -314,7 +348,7 @@ export function exportDocumentToSVG(
         `      <path d="M ${fmt(sc.x - 4.5)} ${fmt(sc.y)} L ${fmt(sc.x + 4.5)} ${fmt(sc.y)} M ${fmt(sc.x)} ${fmt(sc.y - 4.5)} L ${fmt(sc.x)} ${fmt(sc.y + 4.5)}" stroke="#94A3B8" stroke-width="1" fill="none" />`
       );
       targetArr.push('    </g>');
-      if (e.construction) constructionCount++;
+      if (isAuxOrCenter) constructionCount++;
       else geometryCount++;
     } else if (e.type === 'ARC') {
       const arc = e as ArcEntity;
@@ -333,9 +367,9 @@ export function exportDocumentToSVG(
       // SVG Y-axis points downward: world CCW maps to SVG sweep=0, world CW maps to SVG sweep=1
       const sweepFlag = arc.ccw ? 0 : 1;
       targetArr.push(
-        `    <path id="entity-${escapeXml(arc.id)}" data-entity-id="${escapeXml(arc.id)}" data-handle="${escapeXml(arc.handle)}" data-entity-type="ARC" data-dof-status="${statusAttr}" d="M ${fmt(sp1.x)} ${fmt(sp1.y)} A ${fmt(sr)} ${fmt(sr)} 0 ${largeArcFlag} ${sweepFlag} ${fmt(sp2.x)} ${fmt(sp2.y)}" fill="none" stroke="${stroke}" stroke-width="${strokeWidth}" stroke-linecap="round"${dashAttr} />`
+        `    <path id="entity-${escapeXml(arc.id)}" data-entity-id="${escapeXml(arc.id)}" data-handle="${escapeXml(arc.handle)}" data-entity-type="ARC" data-dof-status="${statusAttr}"${layerAttr} d="M ${fmt(sp1.x)} ${fmt(sp1.y)} A ${fmt(sr)} ${fmt(sr)} 0 ${largeArcFlag} ${sweepFlag} ${fmt(sp2.x)} ${fmt(sp2.y)}" fill="none" stroke="${stroke}" stroke-width="${strokeWidth}" stroke-linecap="round"${dashAttr} />`
       );
-      if (arc.construction) constructionCount++;
+      if (isAuxOrCenter) constructionCount++;
       else geometryCount++;
     }
   }
@@ -344,6 +378,7 @@ export function exportDocumentToSVG(
   const vertexLines: string[] = [];
   let vertexCount = 0;
   for (const p of Object.values(doc.points)) {
+    if (!isPointVisible(doc, p.id)) continue;
     const sp = toSvg(p.x, p.y);
     const isFixed =
       p.fixed ||
@@ -376,6 +411,7 @@ export function exportDocumentToSVG(
     for (const c of Object.values(doc.constraints)) {
       const meta = CONSTRAINT_META[c.type];
       if (!meta.isDimensional || c.value === undefined) continue;
+      if (!isConstraintVisibleByLayers(doc, c)) continue;
       const dimColor = '#64748B';
 
       if (c.type === 'DISTANCE') {

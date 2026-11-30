@@ -7,14 +7,53 @@ import {
   CadConstraint,
   CadDocument,
   CadEntity,
+  CadLayer,
   CadPoint,
   CircleEntity,
   ConstraintId,
   ConstraintType,
+  EntityGroup,
   EntityId,
+  GroupId,
+  LayerId,
   LineEntity,
   PointId,
 } from './types';
+
+function createInitialDocumentLayers(): Record<LayerId, CadLayer> {
+  return {
+    '0': {
+      id: '0',
+      name: '轮廓线',
+      color: '#0F172A',
+      lineStyle: 'SOLID',
+      lineWidth: 2.0,
+      visible: true,
+      locked: false,
+      system: true,
+    },
+    CENTER: {
+      id: 'CENTER',
+      name: '中心线',
+      color: '#DC2626',
+      lineStyle: 'CENTER',
+      lineWidth: 1.35,
+      visible: true,
+      locked: false,
+      system: true,
+    },
+    AUX: {
+      id: 'AUX',
+      name: '辅助线',
+      color: '#4F46E5',
+      lineStyle: 'DASHED',
+      lineWidth: 1.35,
+      visible: true,
+      locked: false,
+      system: true,
+    },
+  };
+}
 
 export function createEmptyDocument(name = '新建零件草图'): CadDocument {
   return {
@@ -25,6 +64,8 @@ export function createEmptyDocument(name = '新建零件草图'): CadDocument {
     points: {},
     entities: {},
     constraints: {},
+    layers: createInitialDocumentLayers(),
+    activeLayerId: '0',
     nextSeq: 1,
   };
 }
@@ -46,14 +87,43 @@ export function cloneDocument(doc: CadDocument): CadDocument {
       points: c.points ? [...c.points] : undefined,
       angleOrient: c.angleOrient ? [c.angleOrient[0], c.angleOrient[1]] : undefined,
       fixedPos: c.fixedPos ? { ...c.fixedPos } : undefined,
+      offsetVec: c.offsetVec ? { ...c.offsetVec } : undefined,
+      arrayCell: c.arrayCell ? { ...c.arrayCell } : undefined,
       labelOffset: c.labelOffset ? { ...c.labelOffset } : undefined,
     };
+  }
+  let groups: Record<GroupId, EntityGroup> | undefined;
+  if (doc.groups) {
+    groups = {};
+    for (const [gid, g] of Object.entries(doc.groups)) {
+      groups[gid] = {
+        ...g,
+        entityIds: [...g.entityIds],
+        arrayMeta: g.arrayMeta
+          ? {
+              ...g.arrayMeta,
+              sourceEntityIds: [...g.arrayMeta.sourceEntityIds],
+              constraintIds: [...g.arrayMeta.constraintIds],
+            }
+          : undefined,
+      };
+    }
+  }
+  let layers: Record<LayerId, CadLayer> | undefined;
+  if (doc.layers) {
+    layers = {};
+    for (const [lid, layer] of Object.entries(doc.layers)) {
+      layers[lid] = { ...layer };
+    }
   }
   return {
     ...doc,
     points,
     entities,
     constraints,
+    ...(groups ? { groups } : {}),
+    ...(layers ? { layers } : {}),
+    ...(doc.activeLayerId ? { activeLayerId: doc.activeLayerId } : {}),
   };
 }
 
@@ -202,6 +272,33 @@ export function deleteEntitiesFromDoc(doc: CadDocument, entityIds: EntityId[]): 
       }
     }
   }
+  // Prune deleted entities from groups; auto-dissolve groups with < 2 valid members
+  if (next.groups) {
+    for (const [gid, g] of Object.entries(next.groups)) {
+      const remaining = g.entityIds.filter((eid) => !delSet.has(eid) && Boolean(next.entities[eid]));
+      if (remaining.length < 2) {
+        delete next.groups[gid];
+      } else {
+        const nextArrayMeta = g.arrayMeta
+          ? {
+              ...g.arrayMeta,
+              sourceEntityIds: g.arrayMeta.sourceEntityIds.filter(
+                (eid) => !delSet.has(eid) && Boolean(next.entities[eid])
+              ),
+              constraintIds: g.arrayMeta.constraintIds.filter((cid) => Boolean(next.constraints[cid])),
+            }
+          : undefined;
+        next.groups[gid] = {
+          ...g,
+          entityIds: remaining,
+          ...(nextArrayMeta ? { arrayMeta: nextArrayMeta } : {}),
+        };
+      }
+    }
+    if (Object.keys(next.groups).length === 0) {
+      delete next.groups;
+    }
+  }
   return next;
 }
 
@@ -214,6 +311,16 @@ export function deleteConstraintFromDoc(doc: CadDocument, constraintId: Constrai
     }
   }
   delete next.constraints[constraintId];
+  if (next.groups) {
+    for (const g of Object.values(next.groups)) {
+      if (g.arrayMeta && g.arrayMeta.constraintIds.includes(constraintId)) {
+        g.arrayMeta = {
+          ...g.arrayMeta,
+          constraintIds: g.arrayMeta.constraintIds.filter((id) => id !== constraintId),
+        };
+      }
+    }
+  }
   return next;
 }
 

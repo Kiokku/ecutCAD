@@ -132,6 +132,36 @@ function isValidConstraint(c: unknown): c is CadConstraint {
   if (c.value !== undefined && (typeof c.value !== 'number' || !Number.isFinite(c.value))) {
     return false;
   }
+  if (c.offsetVec !== undefined) {
+    if (
+      !isRecord(c.offsetVec) ||
+      typeof c.offsetVec.dx !== 'number' ||
+      !Number.isFinite(c.offsetVec.dx) ||
+      typeof c.offsetVec.dy !== 'number' ||
+      !Number.isFinite(c.offsetVec.dy)
+    ) {
+      return false;
+    }
+  }
+  if (
+    c.offsetAxis !== undefined &&
+    c.offsetAxis !== 'XY' &&
+    c.offsetAxis !== 'X' &&
+    c.offsetAxis !== 'Y'
+  ) {
+    return false;
+  }
+  if (c.arrayCell !== undefined) {
+    if (
+      !isRecord(c.arrayCell) ||
+      typeof c.arrayCell.row !== 'number' ||
+      !Number.isInteger(c.arrayCell.row) ||
+      typeof c.arrayCell.col !== 'number' ||
+      !Number.isInteger(c.arrayCell.col)
+    ) {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -163,6 +193,70 @@ export function isValidCadDocument(doc: unknown): doc is CadDocument {
 
   for (const [cid, con] of Object.entries(doc.constraints)) {
     if (!isValidConstraint(con) || con.id !== cid) return false;
+  }
+
+  if (doc.groups !== undefined) {
+    if (!isRecord(doc.groups)) return false;
+    for (const [gid, grp] of Object.entries(doc.groups)) {
+      if (!isRecord(grp)) return false;
+      if (grp.id !== gid || typeof grp.name !== 'string' || grp.name.trim().length === 0) {
+        return false;
+      }
+      if (!Array.isArray(grp.entityIds)) return false;
+      for (const eid of grp.entityIds) {
+        if (typeof eid !== 'string' || !doc.entities[eid]) return false;
+      }
+      if (grp.arrayMeta !== undefined) {
+        if (!isRecord(grp.arrayMeta)) return false;
+        if (
+          grp.arrayMeta.kind !== 'RECTANGULAR' ||
+          typeof grp.arrayMeta.rows !== 'number' ||
+          !Number.isInteger(grp.arrayMeta.rows) ||
+          grp.arrayMeta.rows < 1 ||
+          typeof grp.arrayMeta.cols !== 'number' ||
+          !Number.isInteger(grp.arrayMeta.cols) ||
+          grp.arrayMeta.cols < 1 ||
+          typeof grp.arrayMeta.rowSpacing !== 'number' ||
+          !Number.isFinite(grp.arrayMeta.rowSpacing) ||
+          typeof grp.arrayMeta.colSpacing !== 'number' ||
+          !Number.isFinite(grp.arrayMeta.colSpacing) ||
+          !Array.isArray(grp.arrayMeta.sourceEntityIds) ||
+          !grp.arrayMeta.sourceEntityIds.every((id) => typeof id === 'string') ||
+          !Array.isArray(grp.arrayMeta.constraintIds) ||
+          !grp.arrayMeta.constraintIds.every((id) => typeof id === 'string')
+        ) {
+          return false;
+        }
+      }
+    }
+  }
+
+  if (doc.layers !== undefined) {
+    if (!isRecord(doc.layers)) return false;
+    for (const [lid, layer] of Object.entries(doc.layers)) {
+      if (!isRecord(layer)) return false;
+      if (
+        layer.id !== lid ||
+        typeof layer.name !== 'string' ||
+        layer.name.trim().length === 0 ||
+        typeof layer.color !== 'string' ||
+        (layer.lineStyle !== 'SOLID' &&
+          layer.lineStyle !== 'DASHED' &&
+          layer.lineStyle !== 'CENTER' &&
+          layer.lineStyle !== 'DOTTED') ||
+        typeof layer.lineWidth !== 'number' ||
+        !Number.isFinite(layer.lineWidth) ||
+        layer.lineWidth <= 0 ||
+        typeof layer.visible !== 'boolean' ||
+        typeof layer.locked !== 'boolean'
+      ) {
+        return false;
+      }
+    }
+  }
+
+  if (doc.activeLayerId !== undefined && typeof doc.activeLayerId !== 'string') {
+    return false;
   }
 
   return true;

@@ -1,6 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertOctagon, CheckCircle2, Info, X } from 'lucide-react';
 import {
+  createRectangularArray,
+  updateRectangularArraySpacing,
+} from './cad/arrayOps';
+import {
   DEFAULT_AUTO_CONSTRAIN_OPTIONS,
   runAutoConstrain,
 } from './cad/autoConstrain';
@@ -23,10 +27,32 @@ import {
   scaleDocument,
 } from './cad/document';
 import {
+  createEntityGroup,
+  renameEntityGroup,
+  ungroupByEntityIds,
+  ungroupEntities,
+} from './cad/groups';
+import {
   buildParametricBracket,
   importDrawingFile,
   PresetBlueprint,
 } from './cad/importer';
+import {
+  assignEntitiesToLayer,
+  createLayer,
+  deleteLayer,
+  getActiveLayer,
+  getDocumentLayers,
+  getEntityIdsOnLayer,
+  getEntityLayer,
+  isEntityLocked,
+  isEntityVisible,
+  isPointLocked,
+  setActiveLayer,
+  toggleLayerLock,
+  toggleLayerVisibility,
+  updateLayer,
+} from './cad/layers';
 import { computeSegmentAngleGeometry, dist, pointToLineSignedDist, Vec2 } from './cad/math';
 import {
   addParametricRectangle,
@@ -34,12 +60,19 @@ import {
   AngleSwitchAction,
   applyChamfer,
   applyFillet,
+  createQuickMirrorAxis,
   findVisualMismatchAngleConstraints,
+  mirrorSketchEntities,
   rotateSketchEntities,
   switchAngleConstraintMode,
+  toggleEntitiesConstruction,
   tryAddConstraint,
 } from './cad/operations';
-import { ANGLE_FLIP_SHORTCUT, resolveKeyboardShortcut } from './cad/shortcuts';
+import {
+  ANGLE_FLIP_SHORTCUT,
+  CONSTRUCTION_TOGGLE_SHORTCUT,
+  resolveKeyboardShortcut,
+} from './cad/shortcuts';
 import { solveDocument, validateDimensionValueChange } from './cad/solver';
 import {
   buildProjectFilename,
@@ -58,11 +91,15 @@ import {
   AutoConstrainReport,
   CadConstraint,
   CadDocument,
+  CadLayer,
   CircleEntity,
   CONSTRAINT_META,
   ConstraintId,
   ConstraintType,
   EntityId,
+  GroupId,
+  LayerId,
+  LayerLineStyle,
   LineEntity,
   PointId,
   ToolMode,
@@ -105,6 +142,7 @@ export default function App() {
   const [tool, setTool] = useState<ToolMode>('SELECT');
   const [selectedEntities, setSelectedEntities] = useState<EntityId[]>([]);
   const [selectedPoints, setSelectedPoints] = useState<PointId[]>([]);
+  const [editingGroupId, setEditingGroupId] = useState<GroupId | null>(null);
   const [hoveredConstraintId, setHoveredConstraintId] = useState<ConstraintId | null>(null);
   const [activeAngleConstraintId, setActiveAngleConstraintId] = useState<ConstraintId | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('constraints');
@@ -146,6 +184,12 @@ export default function App() {
   });
   const hasMountedRef = useRef(false);
   const dirtyForAutosaveRef = useRef(false);
+
+  useEffect(() => {
+    if (editingGroupId && !doc.groups?.[editingGroupId]) {
+      setEditingGroupId(null);
+    }
+  }, [doc.groups, editingGroupId]);
 
   // Debounced save on document changes so edits persist quickly without thrashing during drags
   useEffect(() => {
@@ -269,15 +313,46 @@ export default function App() {
     setTool(nextTool);
     setChamferFirstLine(null);
     setDimFirstEntity(null);
+    if (nextTool === 'MIRROR') {
+      setBanner({
+        kind: 'info',
+        title: '已进入参数化镜像模式 (W)',
+        detail: '请选择一个或多个待镜像图元，并指定一条构造线（或任意直线）作为对称轴，按 Enter 执行镜像。',
+      });
+    } else if (nextTool === 'ARRAY') {
+      setBanner({
+        kind: 'info',
+        title: '已进入矩阵阵列模式 (Z)',
+        detail: '点击或框选需要阵列的源图元，在底部设定行列数与 X/Y 间距，按 Enter 生成参数化阵列组合。',
+      });
+    }
   }, []);
 
   const handleDeleteSelected = useCallback(() => {
     if (selectedEntities.length === 0) return;
-    const next = deleteEntitiesFromDoc(doc, selectedEntities);
+    const deletable = selectedEntities.filter((id) => !isEntityLocked(doc, id));
+    const skipped = selectedEntities.length - deletable.length;
+    if (deletable.length === 0) {
+      setBanner({
+        kind: 'conflict',
+        title: '无法删除：所选图元位于锁定图层',
+        detail: '请先在右侧「图层」面板解锁对应图层后再执行删除。',
+      });
+      return;
+    }
+    const next = deleteEntitiesFromDoc(doc, deletable);
     commitDoc(next);
     setSelectedEntities([]);
     setSelectedPoints([]);
-    setBanner(null);
+    setBanner(
+      skipped > 0
+        ? {
+            kind: 'info',
+            title: `已删除 ${deletable.length} 个图元（跳过 ${skipped} 个锁定图层图元）`,
+            detail: '位于已锁定图层上的图元已受保护未被删除。',
+          }
+        : null
+    );
   }, [commitDoc, doc, selectedEntities]);
 
   // Preset switching
@@ -291,6 +366,7 @@ export default function App() {
     setHistoryFuture([]);
     setSelectedEntities([]);
     setSelectedPoints([]);
+    setEditingGroupId(null);
     setHoveredConstraintId(null);
     setChamferFirstLine(null);
     setDimFirstEntity(null);
@@ -322,6 +398,7 @@ export default function App() {
     setHistoryFuture([]);
     setSelectedEntities([]);
     setSelectedPoints([]);
+    setEditingGroupId(null);
     setHoveredConstraintId(null);
     setChamferFirstLine(null);
     setDimFirstEntity(null);
@@ -477,6 +554,7 @@ export default function App() {
     setIsDirty(false);
     setSelectedEntities([]);
     setSelectedPoints([]);
+    setEditingGroupId(null);
     setAutoReport(null);
     setConstraintFilter('ALL');
     setDiagnosisActive(false);
@@ -508,6 +586,7 @@ export default function App() {
         setActiveSketchId(null);
         setSelectedEntities([]);
         setSelectedPoints([]);
+        setEditingGroupId(null);
         setAutoReport(null);
         const hasConstraints = Object.keys(res.doc.constraints).length > 0;
         setInspectorTab(file.name.toLowerCase().endsWith('.json') && hasConstraints ? 'constraints' : 'auto');
@@ -528,29 +607,55 @@ export default function App() {
     [commitDoc]
   );
 
-  // Drawing creation callbacks
+  // Helper to verify active layer is editable before drawing new geometry
+  const ensureActiveLayerDrawable = useCallback((): LayerId | null => {
+    const active = getActiveLayer(doc);
+    if (active.locked) {
+      setBanner({
+        kind: 'conflict',
+        title: `当前绘图图层「${active.name}」已锁定`,
+        detail: '请先在右侧「图层」面板解锁该图层，或点击切换至其他未锁定图层后再绘图。',
+      });
+      return null;
+    }
+    if (!active.visible) {
+      setBanner({
+        kind: 'conflict',
+        title: `当前绘图图层「${active.name}」已隐藏`,
+        detail: '为防止绘出不可见图元，请先取消隐藏该图层或切换至其他可见图层后再绘图。',
+      });
+      return null;
+    }
+    return active.id;
+  }, [doc]);
+
+  // Drawing creation callbacks (automatically assign active layer)
   const handleCreateLine = useCallback(
     (
       p1: { x: number; y: number; existingId?: PointId },
       p2: { x: number; y: number; existingId?: PointId }
     ): PointId | null => {
+      const targetLayerId = ensureActiveLayerDrawable();
+      if (!targetLayerId) return null;
       const next = cloneDocument(doc);
       const id1 = p1.existingId && next.points[p1.existingId] ? p1.existingId : addPoint(next, p1.x, p1.y);
       const id2 = p2.existingId && next.points[p2.existingId] ? p2.existingId : addPoint(next, p2.x, p2.y);
       if (id1 === id2) return null;
-      const line = addLine(next, id1, id2);
+      const line = addLine(next, id1, id2, targetLayerId);
       commitDoc(next);
       setSelectedEntities([line.id]);
       setSelectedPoints([]);
       setBanner(null);
       return id2;
     },
-    [commitDoc, doc]
+    [commitDoc, doc, ensureActiveLayerDrawable]
   );
 
   const handleCreateRect = useCallback(
     (x1: number, y1: number, x2: number, y2: number) => {
-      const { doc: next, entityIds } = addParametricRectangle(doc, x1, y1, x2, y2);
+      const targetLayerId = ensureActiveLayerDrawable();
+      if (!targetLayerId) return;
+      const { doc: next, entityIds } = addParametricRectangle(doc, x1, y1, x2, y2, targetLayerId);
       commitDoc(next);
       setSelectedEntities(entityIds);
       setSelectedPoints([]);
@@ -560,23 +665,25 @@ export default function App() {
         detail: '系统已自动附带四边水平/竖直约束，可继续标注长宽尺寸或倒角/倒圆角。',
       });
     },
-    [commitDoc, doc]
+    [commitDoc, doc, ensureActiveLayerDrawable]
   );
 
   const handleCreateCircle = useCallback(
     (center: { x: number; y: number; existingId?: PointId }, radius: number) => {
+      const targetLayerId = ensureActiveLayerDrawable();
+      if (!targetLayerId) return;
       const next = cloneDocument(doc);
       const cid =
         center.existingId && next.points[center.existingId]
           ? center.existingId
           : addPoint(next, center.x, center.y);
-      const circle = addCircle(next, cid, radius);
+      const circle = addCircle(next, cid, radius, targetLayerId);
       commitDoc(next);
       setSelectedEntities([circle.id]);
       setSelectedPoints([]);
       setBanner(null);
     },
-    [commitDoc, doc]
+    [commitDoc, doc, ensureActiveLayerDrawable]
   );
 
   const handleCreateArc = useCallback(
@@ -586,6 +693,8 @@ export default function App() {
       p2: Vec2,
       radius: number
     ) => {
+      const targetLayerId = ensureActiveLayerDrawable();
+      if (!targetLayerId) return;
       const next = cloneDocument(doc);
       const cid =
         center.existingId && next.points[center.existingId]
@@ -593,18 +702,27 @@ export default function App() {
           : addPoint(next, center.x, center.y);
       const pid1 = addPoint(next, p1.x, p1.y);
       const pid2 = addPoint(next, p2.x, p2.y);
-      const arc = addArc(next, cid, pid1, pid2, radius, true);
+      const arc = addArc(next, cid, pid1, pid2, radius, true, targetLayerId);
       commitDoc(next);
       setSelectedEntities([arc.id]);
       setSelectedPoints([]);
       setBanner(null);
     },
-    [commitDoc, doc]
+    [commitDoc, doc, ensureActiveLayerDrawable]
   );
 
   // Chamfer & Fillet 2-line pick handler
   const handleCornerToolPick = useCallback(
     (lineId: EntityId) => {
+      if (isEntityLocked(doc, lineId)) {
+        const layerName = getEntityLayer(doc, lineId).name;
+        setBanner({
+          kind: 'conflict',
+          title: `图元 ${lineId} 所在图层「${layerName}」已锁定`,
+          detail: '锁定图层上的直线不可执行倒角或倒圆角修剪，请先解锁对应图层。',
+        });
+        return;
+      }
       if (!chamferFirstLine) {
         setChamferFirstLine(lineId);
         setSelectedEntities([lineId]);
@@ -732,6 +850,11 @@ export default function App() {
         candidate.entities = [l1.id, l2.id];
         candidate.value = Number(geom.angleDeg.toFixed(1));
         candidate.angleOrient = geom.orient;
+      } else if (type === 'SYMMETRIC') {
+        const axisLine = ents.find((eid) => doc.entities[eid]?.type === 'LINE');
+        if (!axisLine || pts.length < 2) return;
+        candidate.entities = [axisLine];
+        candidate.points = pts.slice(0, 2);
       } else {
         candidate.entities = ents.slice(0, type === 'HORIZONTAL' || type === 'VERTICAL' ? 1 : 2);
       }
@@ -829,6 +952,144 @@ export default function App() {
     return null;
   }, [activeAngleConstraintId, doc, hoveredConstraintId, selectedEntities]);
 
+  const handleCreateGroup = useCallback(() => {
+    const res = createEntityGroup(doc, selectedEntities);
+    if (!res.ok || !res.group) {
+      setBanner({
+        kind: 'info',
+        title: '无法创建编组',
+        detail: res.error ?? '请至少选中 2 个图元后再执行成组。',
+      });
+      return;
+    }
+    commitDoc(res.doc);
+    setEditingGroupId(null);
+    setSelectedEntities(res.group.entityIds);
+    setSelectedPoints([]);
+    setBanner({
+      kind: 'success',
+      title: `已成组：${res.group.name}（共 ${res.group.entityIds.length} 个图元）`,
+      detail: '成组后点击任意成员即可整体选择与移动；双击编组或在「特征树」点击「编辑」可展开单独编辑组内图元。',
+    });
+  }, [commitDoc, doc, selectedEntities]);
+
+  const handleUngroupGroup = useCallback(
+    (groupId: GroupId) => {
+      const res = ungroupEntities(doc, [groupId]);
+      if (!res.ok) return;
+      commitDoc(res.doc);
+      if (editingGroupId === groupId) {
+        setEditingGroupId(null);
+      }
+      setSelectedEntities(res.memberEntityIds ?? []);
+      setSelectedPoints([]);
+      const removedName = res.removedGroups?.[0]?.name ?? groupId;
+      setBanner({
+        kind: 'success',
+        title: `已解散编组：${removedName}`,
+        detail: `已恢复 ${res.memberEntityIds?.length ?? 0} 个图元为独立状态，所有几何与尺寸约束均完整保留。`,
+      });
+    },
+    [commitDoc, doc, editingGroupId]
+  );
+
+  const handleUngroupSelection = useCallback(() => {
+    if (editingGroupId && doc.groups?.[editingGroupId]) {
+      handleUngroupGroup(editingGroupId);
+      return;
+    }
+    const res = ungroupByEntityIds(doc, selectedEntities);
+    if (!res.ok) {
+      setBanner({
+        kind: 'info',
+        title: '无法解散编组',
+        detail: res.error ?? '请先选中一个编组后再执行解组。',
+      });
+      return;
+    }
+    commitDoc(res.doc);
+    setEditingGroupId(null);
+    setSelectedEntities(res.memberEntityIds ?? selectedEntities);
+    setSelectedPoints([]);
+    const names = (res.removedGroups ?? []).map((g) => g.name).join('、');
+    setBanner({
+      kind: 'success',
+      title: `已解散编组：${names}`,
+      detail: '所有图元已恢复为独立可选状态，几何与尺寸约束均保持不变。',
+    });
+  }, [commitDoc, doc, editingGroupId, handleUngroupGroup, selectedEntities]);
+
+  const handleRenameGroup = useCallback(
+    (groupId: GroupId, name: string) => {
+      const res = renameEntityGroup(doc, groupId, name);
+      if (!res.ok || !res.group) return;
+      commitDoc(res.doc);
+      setBanner({
+        kind: 'success',
+        title: `编组已重命名为：${res.group.name}`,
+        detail: '特征树与画布标签已同步更新。',
+      });
+    },
+    [commitDoc, doc]
+  );
+
+  const handleEnterGroupEdit = useCallback(
+    (groupId: GroupId) => {
+      const grp = doc.groups?.[groupId];
+      if (!grp) return;
+      setTool('SELECT');
+      setEditingGroupId(groupId);
+      setBanner(null);
+    },
+    [doc.groups]
+  );
+
+  const handleExitGroupEdit = useCallback(() => {
+    setEditingGroupId((prevId) => {
+      if (prevId && doc.groups?.[prevId]) {
+        const members = doc.groups[prevId].entityIds.filter((id) => Boolean(doc.entities[id]));
+        setSelectedEntities(members);
+        setSelectedPoints([]);
+      }
+      return null;
+    });
+    setBanner(null);
+  }, [doc.entities, doc.groups]);
+
+  const handleToggleEditGroup = useCallback(
+    (groupId: GroupId) => {
+      if (editingGroupId === groupId) {
+        handleExitGroupEdit();
+      } else {
+        handleEnterGroupEdit(groupId);
+      }
+    },
+    [editingGroupId, handleEnterGroupEdit, handleExitGroupEdit]
+  );
+
+  const handleSelectGroupFromTree = useCallback(
+    (groupId: GroupId, multi: boolean) => {
+      const grp = doc.groups?.[groupId];
+      if (!grp) return;
+      if (editingGroupId && editingGroupId !== groupId) {
+        setEditingGroupId(null);
+      }
+      const members = grp.entityIds.filter((id) => Boolean(doc.entities[id]));
+      setSelectedEntities((prev) => {
+        if (!multi) return members;
+        const prevSet = new Set(prev);
+        const allSelected = members.every((id) => prevSet.has(id));
+        if (allSelected) {
+          const memberSet = new Set(members);
+          return prev.filter((id) => !memberSet.has(id));
+        }
+        return Array.from(new Set([...prev, ...members]));
+      });
+      setSelectedPoints([]);
+    },
+    [doc.entities, doc.groups, editingGroupId]
+  );
+
   // Global keyboard shortcuts (editing, saving, drafting tools, and context-sensitive geometric constraints)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -850,6 +1111,15 @@ export default function App() {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
         e.preventDefault();
         handleRedo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'g') {
+        e.preventDefault();
+        if (e.shiftKey) {
+          handleUngroupSelection();
+        } else {
+          handleCreateGroup();
+        }
         return;
       }
       if (e.key === 'Delete' || e.key === 'Backspace') {
@@ -884,6 +1154,33 @@ export default function App() {
         return;
       }
 
+      // Dedicated conflict-free construction line toggle shortcut: U
+      if (e.key.toLowerCase() === CONSTRUCTION_TOGGLE_SHORTCUT.toLowerCase()) {
+        e.preventDefault();
+        if (selectedEntities.length === 0) {
+          setBanner({
+            kind: 'info',
+            title: `快捷键 ${CONSTRUCTION_TOGGLE_SHORTCUT}：切换构造线属性`,
+            detail: '请先选中一条或多条图元，再按 U 将其切换为点划线构造轴（可用于镜像对称轴）。',
+          });
+        } else {
+          const res = toggleEntitiesConstruction(doc, selectedEntities);
+          if (res.ok) {
+            commitDoc(res.doc);
+            setBanner({
+              kind: 'success',
+              title: res.construction
+                ? `已将 ${res.updatedIds.length} 个图元设为构造线`
+                : `已将 ${res.updatedIds.length} 个图元恢复为实体轮廓线`,
+              detail: res.construction
+                ? '构造线以点划线显示且不参与轮廓裁剪，可直接作为镜像对称轴使用。'
+                : '已恢复为普通实体线。',
+            });
+          }
+        }
+        return;
+      }
+
       const action = resolveKeyboardShortcut(
         e.key,
         doc,
@@ -908,14 +1205,17 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    commitDoc,
     doc,
     handleApplyConstraint,
+    handleCreateGroup,
     handleDeleteSelected,
     handleRedo,
     handleSaveSketch,
     handleSelectTool,
     handleSwitchAngleMode,
     handleUndo,
+    handleUngroupSelection,
     resolveTargetAngleConstraintId,
     selectedEntities,
     selectedPoints,
@@ -947,7 +1247,7 @@ export default function App() {
     [dimFirstEntity, doc.entities, handleApplyConstraint]
   );
 
-  // Live constrained dragging using softPulls
+  // Live constrained dragging using softPulls (guards locked-layer vertices)
   const handleDragPoints = useCallback(
     (targets: { pointId: PointId; x: number; y: number }[], isEnd: boolean) => {
       if (isEnd) {
@@ -960,13 +1260,15 @@ export default function App() {
         }
         return;
       }
+      const unlockedTargets = targets.filter((t) => !isPointLocked(doc, t.pointId));
+      if (unlockedTargets.length === 0) return;
       if (!dragOriginDocRef.current) {
         dragOriginDocRef.current = doc;
       }
       setDoc((prev) => {
         const res = solveDocument(prev, {
           maxIterations: 22,
-          softPulls: targets.map((t) => ({ ...t, weight: 0.08 })),
+          softPulls: unlockedTargets.map((t) => ({ ...t, weight: 0.08 })),
         });
         return {
           ...prev,
@@ -1048,6 +1350,15 @@ export default function App() {
 
   const handleDeleteEntity = useCallback(
     (eid: EntityId) => {
+      if (isEntityLocked(doc, eid)) {
+        const layerName = getEntityLayer(doc, eid).name;
+        setBanner({
+          kind: 'conflict',
+          title: `图元 ${eid} 所在图层「${layerName}」已锁定`,
+          detail: '请先在「图层」面板解锁该图层后再删除图元。',
+        });
+        return;
+      }
       commitDoc(deleteEntitiesFromDoc(doc, [eid]));
       setSelectedEntities((prev) => prev.filter((id) => id !== eid));
       setBanner(null);
@@ -1055,12 +1366,24 @@ export default function App() {
     [commitDoc, doc]
   );
 
-  const handleSelectEntityFromTree = useCallback((id: EntityId, multi: boolean) => {
-    setSelectedEntities((prev) =>
-      multi ? (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]) : [id]
-    );
-    setSelectedPoints([]);
-  }, []);
+  const handleSelectEntityFromTree = useCallback(
+    (id: EntityId, multi: boolean) => {
+      if (!isEntityVisible(doc, id)) {
+        const layerName = getEntityLayer(doc, id).name;
+        setBanner({
+          kind: 'info',
+          title: `图元 ${id} 所在图层「${layerName}」当前已隐藏`,
+          detail: '请在「图层」面板重新显示该图层后再在画布上选中编辑。',
+        });
+        return;
+      }
+      setSelectedEntities((prev) =>
+        multi ? (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]) : [id]
+      );
+      setSelectedPoints([]);
+    },
+    [doc]
+  );
 
   const handleRunDiagnosis = useCallback(() => {
     setDiagnosisActive(true);
@@ -1131,8 +1454,19 @@ export default function App() {
 
   const handleRotateEntities = useCallback(
     (opts: { entityIds: EntityId[]; pivot: Vec2; angleDeg: number; pivotLabel?: string }) => {
+      const editableIds = opts.entityIds.filter(
+        (id) => isEntityVisible(doc, id) && !isEntityLocked(doc, id)
+      );
+      if (editableIds.length === 0) {
+        setBanner({
+          kind: 'conflict',
+          title: '旋转未执行：目标图元所在图层已锁定或隐藏',
+          detail: '请先在右侧「图层」面板解锁或显示对应图层后再执行旋转。',
+        });
+        return;
+      }
       const res = rotateSketchEntities(doc, {
-        entityIds: opts.entityIds,
+        entityIds: editableIds,
         pivot: opts.pivot,
         angleDeg: opts.angleDeg,
       });
@@ -1178,6 +1512,346 @@ export default function App() {
     [commitDoc, doc]
   );
 
+  const handleToggleConstruction = useCallback(() => {
+    const editable = selectedEntities.filter((id) => !isEntityLocked(doc, id));
+    if (selectedEntities.length > 0 && editable.length === 0) {
+      setBanner({
+        kind: 'conflict',
+        title: '所选图元均位于已锁定图层',
+        detail: '请先在右侧「图层」面板解锁对应图层后再切换构造线属性。',
+      });
+      return;
+    }
+    const res = toggleEntitiesConstruction(doc, editable);
+    if (!res.ok) {
+      setBanner({
+        kind: 'info',
+        title: '请先选择图元',
+        detail: res.error ?? '请先在画布上选中直线或图元，再切换构造线属性。',
+      });
+      return;
+    }
+    commitDoc(res.doc);
+    setBanner({
+      kind: 'success',
+      title: res.construction
+        ? `已将 ${res.updatedIds.length} 个图元设为构造线`
+        : `已将 ${res.updatedIds.length} 个图元恢复为实体轮廓线`,
+      detail: res.construction
+        ? '构造线以点划线显示，可在镜像工具 (W) 中直接指定为对称轴。'
+        : '已恢复为普通实体轮廓线。',
+    });
+  }, [commitDoc, doc, selectedEntities]);
+
+  const handleCreateMirrorAxis = useCallback(
+    (orientation: 'VERTICAL' | 'HORIZONTAL', targetEntityIds: EntityId[]): EntityId | null => {
+      const res = createQuickMirrorAxis(doc, orientation, targetEntityIds);
+      commitDoc(res.doc);
+      setBanner({
+        kind: 'info',
+        title: `已生成${orientation === 'VERTICAL' ? '竖直' : '水平'}构造对称轴 ${res.axisLineId}`,
+        detail: '构造轴端点已自动固定，现可直接查看镜像预览并按 Enter 执行镜像。',
+      });
+      return res.axisLineId;
+    },
+    [commitDoc, doc]
+  );
+
+  const handleMirrorEntities = useCallback(
+    (opts: { entityIds: EntityId[]; axisLineId: EntityId; createSymmetryConstraints: boolean }) => {
+      const res = mirrorSketchEntities(doc, opts);
+      if (!res.ok) {
+        setBanner({
+          kind: 'conflict',
+          title: '镜像未执行',
+          detail: res.error ?? '请确认已选择有效图元与对称轴直线。',
+        });
+        return;
+      }
+      commitDoc(res.doc);
+      setSelectedEntities(res.mirroredEntityIds);
+      setSelectedPoints([]);
+      const symCount = res.symmetryConstraintIds.length;
+      const eqCount = res.equalConstraintIds.length;
+      const constraintSummary = opts.createSymmetryConstraints
+        ? `已自动添加 ${symCount} 项对称约束${eqCount > 0 ? `与 ${eqCount} 项等径约束` : ''}${res.fusedAxisPointCount > 0 ? `，并合并 ${res.fusedAxisPointCount} 个轴上公共顶点` : ''}，修改一侧尺寸时另一侧实时联动。`
+        : '已生成独立镜像副本（未附加对称约束）。';
+      setBanner({
+        kind: 'success',
+        title: `参数化镜像完成：沿构造轴 ${res.axisLineId} 生成 ${res.mirroredEntityIds.length} 个镜像图元`,
+        detail: `${constraintSummary} 当前剩余自由度 DOF = ${solveDocument(res.doc).dof}。`,
+      });
+    },
+    [commitDoc, doc]
+  );
+
+  const handleApplyRectangularArray = useCallback(
+    (opts: {
+      entityIds: EntityId[];
+      rows: number;
+      cols: number;
+      rowSpacing: number;
+      colSpacing: number;
+      createConstraints: boolean;
+    }) => {
+      const res = createRectangularArray(doc, opts);
+      if (!res.ok || !res.group) {
+        setBanner({
+          kind: 'conflict',
+          title: '矩阵阵列未执行',
+          detail: res.error ?? '请检查所选图元与阵列行列/间距参数。',
+        });
+        return;
+      }
+      commitDoc(res.doc);
+      setEditingGroupId(null);
+      setSelectedEntities(res.group.entityIds);
+      setSelectedPoints([]);
+      setTool('SELECT');
+      setInspectorTab('entities');
+      const offsetCount = res.offsetConstraintIds.length;
+      const eqCount = res.equalConstraintIds.length;
+      const constraintNote = opts.createConstraints
+        ? `已自动添加 ${offsetCount} 项位置偏移约束${eqCount > 0 ? `与 ${eqCount} 项等径约束` : ''}，可在右侧「特征树」中直接调整 X/Y 间距或展开编辑。`
+        : '已生成独立阵列组合（未附加位置偏移约束）。';
+      setBanner({
+        kind: 'success',
+        title: `矩阵阵列完成：已生成「${res.group.name}」（共 ${res.group.entityIds.length} 个图元）`,
+        detail: `${constraintNote} 当前剩余自由度 DOF = ${solveDocument(res.doc).dof}。`,
+      });
+    },
+    [commitDoc, doc]
+  );
+
+  const handleUpdateArraySpacing = useCallback(
+    (groupId: GroupId, colSpacing: number, rowSpacing: number) => {
+      const res = updateRectangularArraySpacing(doc, groupId, colSpacing, rowSpacing);
+      if (!res.ok || !res.group) {
+        setBanner({
+          kind: 'conflict',
+          title: '阵列间距更新失败',
+          detail: res.error ?? '无法更新该阵列组合的间距。',
+        });
+        return;
+      }
+      commitDoc(res.doc);
+      setBanner({
+        kind: 'success',
+        title: `已更新「${res.group.name}」间距：X ${colSpacing} mm / Y ${rowSpacing} mm`,
+        detail: `已同步驱动 ${res.updatedConstraintCount} 项位置偏移约束并完成求解。`,
+      });
+    },
+    [commitDoc, doc]
+  );
+
+  // Layer System Handlers
+  const handleSetActiveLayer = useCallback(
+    (layerId: LayerId) => {
+      const res = setActiveLayer(doc, layerId);
+      if (!res.ok || !res.layer) return;
+      commitDoc(res.doc);
+      setBanner({
+        kind: 'info',
+        title: `已切换当前绘图图层：${res.layer.name}`,
+        detail: '后续新建的直线、矩形、圆与圆弧将自动归类至此图层。',
+      });
+    },
+    [commitDoc, doc]
+  );
+
+  const handleCreateLayer = useCallback(
+    (opts: { name: string; color: string; lineStyle: LayerLineStyle }): boolean => {
+      const res = createLayer(doc, opts);
+      if (!res.ok || !res.layer) {
+        setBanner({
+          kind: 'conflict',
+          title: '无法创建图层',
+          detail: res.error ?? '请检查图层名称是否重复或为空。',
+        });
+        return false;
+      }
+      commitDoc(res.doc);
+      setBanner({
+        kind: 'success',
+        title: `已新建图层：${res.layer.name}`,
+        detail: '点击该图层即可设为当前绘图层，或选中图元后点击「移入」将其归类至此图层。',
+      });
+      return true;
+    },
+    [commitDoc, doc]
+  );
+
+  const handleUpdateLayer = useCallback(
+    (
+      layerId: LayerId,
+      patch: Partial<Pick<CadLayer, 'name' | 'color' | 'lineStyle' | 'visible' | 'locked'>>
+    ) => {
+      const res = updateLayer(doc, layerId, patch);
+      if (!res.ok || !res.layer) {
+        setBanner({
+          kind: 'conflict',
+          title: '无法更新图层属性',
+          detail: res.error ?? '请检查图层名称是否重复。',
+        });
+        return;
+      }
+      commitDoc(res.doc);
+    },
+    [commitDoc, doc]
+  );
+
+  const handleToggleLayerVisibility = useCallback(
+    (layerId: LayerId) => {
+      const res = toggleLayerVisibility(doc, layerId);
+      if (!res.ok || !res.layer) return;
+      commitDoc(res.doc);
+      if (!res.layer.visible) {
+        const hiddenIds = new Set(getEntityIdsOnLayer(res.doc, layerId));
+        setSelectedEntities((prev) => prev.filter((id) => !hiddenIds.has(id)));
+        setSelectedPoints([]);
+      }
+      setBanner({
+        kind: 'info',
+        title: res.layer.visible
+          ? `已显示图层：${res.layer.name}`
+          : `已隐藏图层：${res.layer.name}`,
+        detail: res.layer.visible
+          ? '该图层上的图元与标注已恢复显示。'
+          : '已暂时隐藏该图层图元与标注（几何约束关系完整保留，可随时重新显示）。',
+      });
+    },
+    [commitDoc, doc]
+  );
+
+  const handleToggleLayerLock = useCallback(
+    (layerId: LayerId) => {
+      const res = toggleLayerLock(doc, layerId);
+      if (!res.ok || !res.layer) return;
+      commitDoc(res.doc);
+      if (res.layer.locked) {
+        const lockedIds = new Set(getEntityIdsOnLayer(res.doc, layerId));
+        setSelectedEntities((prev) => prev.filter((id) => !lockedIds.has(id)));
+        setSelectedPoints([]);
+      }
+      setBanner({
+        kind: 'info',
+        title: res.layer.locked
+          ? `已锁定图层：${res.layer.name}`
+          : `已解锁图层：${res.layer.name}`,
+        detail: res.layer.locked
+          ? '该图层图元保留可见并支持端点捕捉参考，已禁止拖拽、旋转与删除。'
+          : '该图层已恢复自由选择与编辑。',
+      });
+    },
+    [commitDoc, doc]
+  );
+
+  const handleDeleteLayer = useCallback(
+    (layerId: LayerId) => {
+      const res = deleteLayer(doc, layerId);
+      if (!res.ok || !res.deletedLayer) {
+        setBanner({
+          kind: 'conflict',
+          title: '无法删除图层',
+          detail: res.error ?? '该图层不可删除。',
+        });
+        return;
+      }
+      commitDoc(res.doc);
+      setBanner({
+        kind: 'success',
+        title: `已删除图层：${res.deletedLayer.name}`,
+        detail:
+          res.reassignedCount > 0
+            ? `原属该图层的 ${res.reassignedCount} 个图元已自动迁移至默认「轮廓线」图层，约束保持不变。`
+            : '该空图层已移除。',
+      });
+    },
+    [commitDoc, doc]
+  );
+
+  const handleAssignEntitiesToLayer = useCallback(
+    (entityIds: EntityId[], targetLayerId: LayerId) => {
+      const res = assignEntitiesToLayer(doc, entityIds, targetLayerId);
+      if (!res.ok || !res.targetLayer) {
+        setBanner({
+          kind: 'conflict',
+          title: '图层分配失败',
+          detail: res.error ?? '无法将所选图元移入目标图层。',
+        });
+        return;
+      }
+      commitDoc(res.doc);
+      if (!res.targetLayer.visible) {
+        const movedSet = new Set(res.movedIds);
+        setSelectedEntities((prev) => prev.filter((id) => !movedSet.has(id)));
+      }
+      setBanner({
+        kind: 'success',
+        title: `已将 ${res.movedIds.length} 个图元指定至图层「${res.targetLayer.name}」`,
+        detail:
+          res.skippedLockedIds.length > 0
+            ? `已自动跳过 ${res.skippedLockedIds.length} 个位于已锁定图层的图元。`
+            : !res.targetLayer.visible
+              ? '目标图层当前处于隐藏状态，可在「图层」面板随时恢复显示。'
+              : '画布线型与颜色已同步更新。',
+      });
+    },
+    [commitDoc, doc]
+  );
+
+  const handleShowAllLayers = useCallback(() => {
+    let next = doc;
+    let changed = 0;
+    for (const layer of getDocumentLayers(doc)) {
+      if (!layer.visible) {
+        const res = updateLayer(next, layer.id, { visible: true });
+        if (res.ok) {
+          next = res.doc;
+          changed++;
+        }
+      }
+    }
+    if (changed > 0) {
+      commitDoc(next);
+      setBanner({
+        kind: 'success',
+        title: `已恢复显示全部 ${changed} 个隐藏图层`,
+        detail: '所有图元与标注现均可见。',
+      });
+    }
+  }, [commitDoc, doc]);
+
+  const handleUnlockAllLayers = useCallback(() => {
+    let next = doc;
+    let changed = 0;
+    for (const layer of getDocumentLayers(doc)) {
+      if (layer.locked) {
+        const res = updateLayer(next, layer.id, { locked: false });
+        if (res.ok) {
+          next = res.doc;
+          changed++;
+        }
+      }
+    }
+    if (changed > 0) {
+      commitDoc(next);
+      setBanner({
+        kind: 'success',
+        title: `已解锁全部 ${changed} 个锁定图层`,
+        detail: '所有图层现已恢复正常选择与编辑。',
+      });
+    }
+  }, [commitDoc, doc]);
+
+  const handleLockedEntityAttempt = useCallback((entityId: EntityId, layerName: string) => {
+    setBanner({
+      kind: 'info',
+      title: `图元 ${entityId} 所在图层「${layerName}」已锁定`,
+      detail: '锁定图层不可直接拖拽、删除或编辑；如需修改，请点击右侧「图层」面板解锁。',
+    });
+  }, []);
+
   return (
     <div className="h-screen w-screen flex flex-col bg-slate-50 text-slate-900 overflow-hidden">
       <TopBar
@@ -1205,11 +1879,17 @@ export default function App() {
         tool={tool}
         selectedEntities={selectedEntities}
         selectedPoints={selectedPoints}
+        editingGroupId={editingGroupId}
         chamferSize={chamferSize}
         filletRadius={filletRadius}
         onChangeChamferSize={setChamferSize}
         onChangeFilletRadius={setFilletRadius}
         onApplyConstraint={(t) => handleApplyConstraint(t)}
+        onEnterMirrorMode={() => handleSelectTool('MIRROR')}
+        onToggleConstruction={handleToggleConstruction}
+        onCreateGroup={handleCreateGroup}
+        onUngroup={handleUngroupSelection}
+        onToggleEditGroup={handleToggleEditGroup}
         onClearSelection={() => {
           setSelectedEntities([]);
           setSelectedPoints([]);
@@ -1339,6 +2019,16 @@ export default function App() {
             onToggleBooleanLivePreview={() => setBooleanLivePreview((v) => !v)}
             onApplyBoolean={handleApplyBoolean}
             onRotateEntities={handleRotateEntities}
+            onMirrorEntities={handleMirrorEntities}
+            onCreateMirrorAxis={handleCreateMirrorAxis}
+            onApplyRectangularArray={handleApplyRectangularArray}
+            editingGroupId={editingGroupId}
+            onEnterGroupEdit={handleEnterGroupEdit}
+            onExitGroupEdit={handleExitGroupEdit}
+            onUngroupGroup={handleUngroupGroup}
+            onRenameGroup={handleRenameGroup}
+            onOpenLayersTab={() => setInspectorTab('layers')}
+            onLockedEntityAttempt={handleLockedEntityAttempt}
             onExitToSelect={() => handleSelectTool('SELECT')}
           />
         </div>
@@ -1349,9 +2039,17 @@ export default function App() {
           activeTab={inspectorTab}
           onChangeTab={setInspectorTab}
           selectedEntities={selectedEntities}
+          editingGroupId={editingGroupId}
           hoveredConstraintId={hoveredConstraintId}
           onHoverConstraint={setHoveredConstraintId}
           onSelectEntity={handleSelectEntityFromTree}
+          onCreateGroup={handleCreateGroup}
+          onSelectGroup={handleSelectGroupFromTree}
+          onEnterGroupEdit={handleEnterGroupEdit}
+          onExitGroupEdit={handleExitGroupEdit}
+          onUngroupGroup={handleUngroupGroup}
+          onRenameGroup={handleRenameGroup}
+          onUpdateArraySpacing={handleUpdateArraySpacing}
           onDeleteConstraint={handleDeleteConstraint}
           onDeleteEntity={handleDeleteEntity}
           onEditDimensionValue={handleEditDimensionValue}
@@ -1373,6 +2071,15 @@ export default function App() {
           }}
           onHoverDiagnosisIssue={setFocusedDiagnosisIssueId}
           onQuickApplyConstraint={handleQuickApplyConstraint}
+          onSetActiveLayer={handleSetActiveLayer}
+          onCreateLayer={handleCreateLayer}
+          onUpdateLayer={handleUpdateLayer}
+          onToggleLayerVisibility={handleToggleLayerVisibility}
+          onToggleLayerLock={handleToggleLayerLock}
+          onDeleteLayer={handleDeleteLayer}
+          onAssignEntitiesToLayer={handleAssignEntitiesToLayer}
+          onShowAllLayers={handleShowAllLayers}
+          onUnlockAllLayers={handleUnlockAllLayers}
         />
       </main>
 
@@ -1380,7 +2087,13 @@ export default function App() {
         <SchemaModal doc={doc} onClose={() => setShowSchemaModal(false)} />
       )}
       {showGuideModal && (
-        <GuideModal onClose={() => setShowGuideModal(false)} />
+        <GuideModal
+          onClose={() => setShowGuideModal(false)}
+          onSelectTool={(nextTool) => {
+            handleSelectTool(nextTool);
+            setShowGuideModal(false);
+          }}
+        />
       )}
       {showLibraryModal && (
         <SketchLibraryModal

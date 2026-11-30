@@ -8,6 +8,7 @@
 
 import {
   addArc,
+  addCircle,
   addConstraintRecord,
   addLine,
   addPoint,
@@ -20,6 +21,7 @@ import {
   dot,
   intersectInfiniteLines,
   normalize,
+  Vec2,
 } from './math';
 import { checkCandidateConstraint, solveDocument } from './solver';
 import {
@@ -100,7 +102,8 @@ export function addParametricRectangle(
   x1: number,
   y1: number,
   x2: number,
-  y2: number
+  y2: number,
+  layer = '0'
 ): { doc: CadDocument; entityIds: EntityId[] } {
   const next = cloneDocument(doc);
   const left = Math.min(x1, x2);
@@ -113,10 +116,10 @@ export function addParametricRectangle(
   const pTR = addPoint(next, right, top);
   const pTL = addPoint(next, left, top);
 
-  const lBottom = addLine(next, pBL, pBR);
-  const lRight = addLine(next, pBR, pTR);
-  const lTop = addLine(next, pTR, pTL);
-  const lLeft = addLine(next, pTL, pBL);
+  const lBottom = addLine(next, pBL, pBR, layer);
+  const lRight = addLine(next, pBR, pTR, layer);
+  const lTop = addLine(next, pTR, pTL, layer);
+  const lLeft = addLine(next, pTL, pBL, layer);
 
   // Add non-redundant H/V constraints for all 4 sides (each controls 1 coord delta => independent!)
   addConstraintRecord(next, 'HORIZONTAL', [lBottom.id]);
@@ -985,5 +988,376 @@ export function switchAngleConstraintMode(
     nextMode: afterAnalysis?.mode ?? (nextReflex ? 'REFLEX' : 'INTERIOR'),
     previousValue: analysis.currentDeg,
     nextValue,
+  };
+}
+
+/**
+ * Reflect a 2D point across an infinite line passing through `a1` and `a2`.
+ */
+export function reflectPointAcrossLine(pt: Vec2, a1: Vec2, a2: Vec2): Vec2 {
+  const dx = a2.x - a1.x;
+  const dy = a2.y - a1.y;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-12) return { x: pt.x, y: pt.y };
+  const vx = pt.x - a1.x;
+  const vy = pt.y - a1.y;
+  const t = (vx * dx + vy * dy) / lenSq;
+  const fx = a1.x + t * dx;
+  const fy = a1.y + t * dy;
+  return {
+    x: 2 * fx - pt.x,
+    y: 2 * fy - pt.y,
+  };
+}
+
+export interface ToggleConstructionResult {
+  ok: boolean;
+  doc: CadDocument;
+  updatedIds: EntityId[];
+  construction: boolean;
+  error?: string;
+}
+
+/**
+ * Toggle construction-geometry status (`construction: true/false`) on one or more entities.
+ * If all valid target entities are already construction geometry, converts them back to solid;
+ * otherwise marks them all as construction geometry (dashed centerlines / reference axes).
+ */
+export function toggleEntitiesConstruction(
+  doc: CadDocument,
+  entityIds: EntityId[]
+): ToggleConstructionResult {
+  const validIds = entityIds.filter((id) => Boolean(doc.entities[id]));
+  if (validIds.length === 0) {
+    return {
+      ok: false,
+      doc,
+      updatedIds: [],
+      construction: false,
+      error: '请先选择至少一个图元，再切换构造线属性。',
+    };
+  }
+
+  const next = cloneDocument(doc);
+  const allConstruction = validIds.every((id) => Boolean(next.entities[id]?.construction));
+  const nextState = !allConstruction;
+
+  for (const id of validIds) {
+    const ent = next.entities[id];
+    if (ent) {
+      ent.construction = nextState ? true : undefined;
+    }
+  }
+
+  return {
+    ok: true,
+    doc: next,
+    updatedIds: validIds,
+    construction: nextState,
+  };
+}
+
+export interface CreateQuickMirrorAxisResult {
+  doc: CadDocument;
+  axisLineId: EntityId;
+}
+
+/**
+ * Create a ready-to-use anchored vertical or horizontal construction line outside (or centered on)
+ * the target geometry so users can immediately run parametric Mirror even on a sketch without centerlines.
+ */
+export function createQuickMirrorAxis(
+  doc: CadDocument,
+  orientation: 'VERTICAL' | 'HORIZONTAL',
+  targetEntityIds?: EntityId[]
+): CreateQuickMirrorAxisResult {
+  const next = cloneDocument(doc);
+  const ids =
+    targetEntityIds && targetEntityIds.length > 0
+      ? targetEntityIds.filter((id) => Boolean(next.entities[id]))
+      : Object.keys(next.entities);
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+
+  for (const eid of ids) {
+    const e = next.entities[eid];
+    if (!e) continue;
+    if (e.type === 'LINE') {
+      const p1 = next.points[e.p1];
+      const p2 = next.points[e.p2];
+      if (p1) {
+        minX = Math.min(minX, p1.x);
+        maxX = Math.max(maxX, p1.x);
+        minY = Math.min(minY, p1.y);
+        maxY = Math.max(maxY, p1.y);
+      }
+      if (p2) {
+        minX = Math.min(minX, p2.x);
+        maxX = Math.max(maxX, p2.x);
+        minY = Math.min(minY, p2.y);
+        maxY = Math.max(maxY, p2.y);
+      }
+    } else {
+      const c = next.points[e.center];
+      if (c) {
+        minX = Math.min(minX, c.x - e.radius);
+        maxX = Math.max(maxX, c.x + e.radius);
+        minY = Math.min(minY, c.y - e.radius);
+        maxY = Math.max(maxY, c.y + e.radius);
+      }
+    }
+  }
+
+  if (!Number.isFinite(minX)) {
+    minX = -50;
+    maxX = 50;
+    minY = -50;
+    maxY = 50;
+  }
+
+  const spanX = Math.max(40, maxX - minX);
+  const spanY = Math.max(40, maxY - minY);
+  const padX = Math.max(20, spanX * 0.25);
+  const padY = Math.max(20, spanY * 0.25);
+
+  let p1Id: PointId;
+  let p2Id: PointId;
+  if (orientation === 'VERTICAL') {
+    const axisX = ids.length > 0 ? Math.round((maxX + 15) * 10) / 10 : 0;
+    p1Id = addPoint(next, axisX, Math.round((minY - padY) * 10) / 10, true);
+    p2Id = addPoint(next, axisX, Math.round((maxY + padY) * 10) / 10, true);
+  } else {
+    const axisY = ids.length > 0 ? Math.round((minY - 15) * 10) / 10 : 0;
+    p1Id = addPoint(next, Math.round((minX - padX) * 10) / 10, axisY, true);
+    p2Id = addPoint(next, Math.round((maxX + padX) * 10) / 10, axisY, true);
+  }
+
+  const axisLine = addLine(next, p1Id, p2Id, 'CENTER');
+  axisLine.construction = true;
+
+  // Anchor both axis endpoints with explicit FIXED constraints so mirroring stays rigid
+  addConstraintRecord(next, 'FIXED', [], {
+    points: [p1Id],
+    fixedPos: { x: next.points[p1Id].x, y: next.points[p1Id].y },
+  });
+  addConstraintRecord(next, 'FIXED', [], {
+    points: [p2Id],
+    fixedPos: { x: next.points[p2Id].x, y: next.points[p2Id].y },
+  });
+
+  const solved = solveDocument(next);
+  next.points = solved.points;
+  next.entities = solved.entities;
+
+  return { doc: next, axisLineId: axisLine.id };
+}
+
+export interface MirrorEntitiesOptions {
+  /** Source entity IDs to reflect across the symmetry axis */
+  entityIds: EntityId[];
+  /** Line entity ID serving as the symmetry axis (auto-marked as construction line) */
+  axisLineId: EntityId;
+  /** Whether to bind mirrored pairs with parametric SYMMETRIC / EQUAL constraints (default: true) */
+  createSymmetryConstraints?: boolean;
+}
+
+export interface MirrorEntitiesResult {
+  ok: boolean;
+  doc: CadDocument;
+  error?: string;
+  axisLineId: EntityId;
+  mirroredEntityIds: EntityId[];
+  mirroredPointIds: PointId[];
+  fusedAxisPointCount: number;
+  symmetryConstraintIds: string[];
+  equalConstraintIds: string[];
+}
+
+/**
+ * Parametrically mirror one or more entities across a designated construction axis line.
+ *
+ * - Automatically marks the axis line as `construction: true` (dash-dot centerline).
+ * - Fuses vertices that already lie on the symmetry axis (no duplicate points on the axis).
+ * - Preserves shared topology among mirrored source entities (shared vertices remain shared).
+ * - Flips `arc.ccw` under reflection so mirrored arcs sweep the exact reflected path.
+ * - When `createSymmetryConstraints` is enabled (default), links every mirrored point pair with a
+ *   `SYMMETRIC` constraint across `axisLineId` and every mirrored circle pair with an `EQUAL`
+ *   constraint so future edits or drags propagate parametrically across the axis in real time.
+ */
+export function mirrorSketchEntities(
+  doc: CadDocument,
+  options: MirrorEntitiesOptions
+): MirrorEntitiesResult {
+  const { entityIds, axisLineId, createSymmetryConstraints = true } = options;
+
+  const axisEntity = doc.entities[axisLineId];
+  if (!axisEntity || axisEntity.type !== 'LINE') {
+    return {
+      ok: false,
+      doc,
+      error: '请指定一条有效的直线或构造线作为对称轴。',
+      axisLineId,
+      mirroredEntityIds: [],
+      mirroredPointIds: [],
+      fusedAxisPointCount: 0,
+      symmetryConstraintIds: [],
+      equalConstraintIds: [],
+    };
+  }
+
+  const a1Orig = doc.points[axisEntity.p1];
+  const a2Orig = doc.points[axisEntity.p2];
+  if (!a1Orig || !a2Orig || dist(a1Orig, a2Orig) < 1e-6) {
+    return {
+      ok: false,
+      doc,
+      error: '对称轴长度过短，请选择有效的构造直线。',
+      axisLineId,
+      mirroredEntityIds: [],
+      mirroredPointIds: [],
+      fusedAxisPointCount: 0,
+      symmetryConstraintIds: [],
+      equalConstraintIds: [],
+    };
+  }
+
+  // Deduplicate source entities and exclude the symmetry axis itself
+  const seen = new Set<EntityId>();
+  const sourceIds: EntityId[] = [];
+  for (const eid of entityIds) {
+    if (eid === axisLineId || seen.has(eid) || !doc.entities[eid]) continue;
+    seen.add(eid);
+    sourceIds.push(eid);
+  }
+
+  if (sourceIds.length === 0) {
+    return {
+      ok: false,
+      doc,
+      error: '请先选择至少一个需要镜像的图元（对称轴本身除外）。',
+      axisLineId,
+      mirroredEntityIds: [],
+      mirroredPointIds: [],
+      fusedAxisPointCount: 0,
+      symmetryConstraintIds: [],
+      equalConstraintIds: [],
+    };
+  }
+
+  const next = cloneDocument(doc);
+  const axisLine = next.entities[axisLineId] as LineEntity;
+  axisLine.construction = true;
+
+  const a1 = { x: next.points[axisLine.p1].x, y: next.points[axisLine.p1].y };
+  const a2 = { x: next.points[axisLine.p2].x, y: next.points[axisLine.p2].y };
+
+  const pointMap = new Map<PointId, PointId>();
+  const symmetricPairs: Array<[PointId, PointId]> = [];
+  const mirroredPointIds: PointId[] = [];
+  let fusedAxisPointCount = 0;
+
+  const getMirroredPoint = (pid: PointId): PointId => {
+    const cached = pointMap.get(pid);
+    if (cached) return cached;
+
+    const pt = next.points[pid];
+    const reflected = reflectPointAcrossLine(pt, a1, a2);
+    // Point lies directly on the symmetry axis -> share/fuse vertex cleanly
+    if (dist(pt, reflected) < 1e-3) {
+      pointMap.set(pid, pid);
+      fusedAxisPointCount += 1;
+      return pid;
+    }
+
+    const newPid = addPoint(next, reflected.x, reflected.y, false);
+    pointMap.set(pid, newPid);
+    mirroredPointIds.push(newPid);
+    symmetricPairs.push([pid, newPid]);
+    return newPid;
+  };
+
+  const mirroredEntityIds: EntityId[] = [];
+  const mirroredCirclePairs: Array<[EntityId, EntityId]> = [];
+
+  for (const eid of sourceIds) {
+    const ent = next.entities[eid];
+    if (!ent) continue;
+
+    if (ent.type === 'LINE') {
+      const np1 = getMirroredPoint(ent.p1);
+      const np2 = getMirroredPoint(ent.p2);
+      if (np1 === np2) continue;
+      // Skip if the entire segment lies directly along the symmetry axis
+      if ((np1 === ent.p1 && np2 === ent.p2) || (np1 === ent.p2 && np2 === ent.p1)) {
+        continue;
+      }
+      const newLine = addLine(next, np1, np2, ent.layer);
+      if (ent.construction) newLine.construction = true;
+      mirroredEntityIds.push(newLine.id);
+    } else if (ent.type === 'CIRCLE') {
+      const nc = getMirroredPoint(ent.center);
+      // Skip creating an identical overlapping circle if its center lies directly on the axis
+      if (nc === ent.center) continue;
+      const newCircle = addCircle(next, nc, ent.radius, ent.layer);
+      if (ent.construction) newCircle.construction = true;
+      mirroredEntityIds.push(newCircle.id);
+      mirroredCirclePairs.push([ent.id, newCircle.id]);
+    } else if (ent.type === 'ARC') {
+      const nc = getMirroredPoint(ent.center);
+      const np1 = getMirroredPoint(ent.p1);
+      const np2 = getMirroredPoint(ent.p2);
+      if (nc === ent.center && np1 === ent.p1 && np2 === ent.p2) continue;
+      const newArc = addArc(next, nc, np1, np2, ent.radius, !ent.ccw, ent.layer);
+      if (ent.construction) newArc.construction = true;
+      mirroredEntityIds.push(newArc.id);
+    }
+  }
+
+  if (mirroredEntityIds.length === 0) {
+    return {
+      ok: false,
+      doc,
+      error: '所选图元均完全位于对称轴上，无需生成重复镜像图元。',
+      axisLineId,
+      mirroredEntityIds: [],
+      mirroredPointIds: [],
+      fusedAxisPointCount,
+      symmetryConstraintIds: [],
+      equalConstraintIds: [],
+    };
+  }
+
+  const symmetryConstraintIds: string[] = [];
+  const equalConstraintIds: string[] = [];
+
+  if (createSymmetryConstraints) {
+    for (const [origPid, newPid] of symmetricPairs) {
+      const c = addConstraintRecord(next, 'SYMMETRIC', [axisLineId], {
+        points: [origPid, newPid],
+      });
+      symmetryConstraintIds.push(c.id);
+    }
+    for (const [srcCircleId, dstCircleId] of mirroredCirclePairs) {
+      const c = addConstraintRecord(next, 'EQUAL', [srcCircleId, dstCircleId]);
+      equalConstraintIds.push(c.id);
+    }
+  }
+
+  const solved = solveDocument(next);
+  next.points = solved.points;
+  next.entities = solved.entities;
+
+  return {
+    ok: true,
+    doc: next,
+    axisLineId,
+    mirroredEntityIds,
+    mirroredPointIds,
+    fusedAxisPointCount,
+    symmetryConstraintIds,
+    equalConstraintIds,
   };
 }
