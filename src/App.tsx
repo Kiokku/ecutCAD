@@ -104,6 +104,10 @@ import {
   PointId,
   ToolMode,
 } from './cad/types';
+import {
+  PendingDocumentAction,
+  shouldPromptUnsavedChanges,
+} from './cad/unsavedGuard';
 import { ArchiveExportModal } from './components/ArchiveExportModal';
 import { CadCanvas } from './components/CadCanvas';
 import { ConstraintRibbon } from './components/ConstraintRibbon';
@@ -113,6 +117,7 @@ import { SchemaModal } from './components/SchemaModal';
 import { SketchLibraryModal } from './components/SketchLibraryModal';
 import { ToolRail } from './components/ToolRail';
 import { TopBar } from './components/TopBar';
+import { UnsavedChangesModal } from './components/UnsavedChangesModal';
 
 interface BannerMessage {
   kind: 'conflict' | 'success' | 'info';
@@ -135,7 +140,19 @@ export default function App() {
     if (!candidate) return null;
     return loadSketchLibrary().some((s) => s.id === candidate) ? candidate : null;
   });
-  const [isDirty, setIsDirty] = useState<boolean>(false);
+  const [isDirty, setIsDirty] = useState<boolean>(() => {
+    if (!initialRestored) return false;
+    const restoredSketchId =
+      initialRestored.activeSketchId &&
+      loadSketchLibrary().some((s) => s.id === initialRestored.activeSketchId)
+        ? initialRestored.activeSketchId
+        : null;
+    return (
+      !restoredSketchId &&
+      !initialRestored.activePresetId &&
+      Object.keys(initialRestored.doc.entities).length > 0
+    );
+  });
   const [historyPast, setHistoryPast] = useState<CadDocument[]>([]);
   const [historyFuture, setHistoryFuture] = useState<CadDocument[]>([]);
 
@@ -162,6 +179,7 @@ export default function App() {
   const [showGuideModal, setShowGuideModal] = useState<boolean>(false);
   const [showArchiveModal, setShowArchiveModal] = useState<boolean>(false);
   const [showLibraryModal, setShowLibraryModal] = useState<boolean>(false);
+  const [pendingDocAction, setPendingDocAction] = useState<PendingDocumentAction | null>(null);
   const [dofViewEnabled, setDofViewEnabled] = useState<boolean>(false);
   const [constraintFilter, setConstraintFilter] = useState<ConstraintFilterValue>('ALL');
   const [booleanOp, setBooleanOp] = useState<BooleanOpType>('UNION');
@@ -606,6 +624,92 @@ export default function App() {
     },
     [commitDoc]
   );
+
+  // Execute a document-replacing navigation action (optionally reporting the just-saved draft)
+  const executePendingDocAction = useCallback(
+    (action: PendingDocumentAction, savedDraftName?: string) => {
+      if (action.kind === 'PRESET') {
+        handleSelectPreset(action.preset);
+        if (savedDraftName) {
+          setBanner({
+            kind: 'success',
+            title: `已保存「${savedDraftName}」，并切换至 ${action.preset.name}`,
+            detail: '原草稿已安全存入「我的草图库」，可随时从顶部下拉框或草图库重新打开。',
+          });
+        }
+      } else if (action.kind === 'SAVED_SKETCH') {
+        handleOpenSavedSketch(action.record);
+        if (savedDraftName) {
+          setBanner({
+            kind: 'success',
+            title: `已保存「${savedDraftName}」，并打开 ${action.record.name}`,
+            detail: '原草稿已安全存入「我的草图库」。',
+          });
+        }
+      } else if (action.kind === 'NEW_SKETCH') {
+        handleNewSketch();
+        if (savedDraftName) {
+          setBanner({
+            kind: 'success',
+            title: `已保存「${savedDraftName}」，并新建空白草图`,
+            detail: '原草稿已安全存入「我的草图库」，可随时切换回原图纸继续编辑。',
+          });
+        }
+      } else if (action.kind === 'IMPORT_FILE') {
+        void handleImportFile(action.file);
+      }
+    },
+    [handleImportFile, handleNewSketch, handleOpenSavedSketch, handleSelectPreset]
+  );
+
+  // Guard every document-replacing action so unsaved drafts are never lost silently
+  const requestDocAction = useCallback(
+    (action: PendingDocumentAction) => {
+      const needsPrompt = shouldPromptUnsavedChanges(
+        { doc, isDirty, activeSketchId, activePresetId },
+        action
+      );
+      if (needsPrompt) {
+        setPendingDocAction(action);
+        return;
+      }
+      executePendingDocAction(action);
+    },
+    [activePresetId, activeSketchId, doc, executePendingDocAction, isDirty]
+  );
+
+  const handleConfirmSaveAndProceed = useCallback(
+    (saveName?: string) => {
+      const action = pendingDocAction;
+      if (!action) return;
+      const docToSave =
+        !activeSketchId && saveName?.trim()
+          ? { ...doc, name: saveName.trim() }
+          : doc;
+      const res = saveSketchToLibrary(docToSave, { sketchId: activeSketchId });
+      if (!res.ok) {
+        setPendingDocAction(null);
+        setBanner({
+          kind: 'conflict',
+          title: '草图保存失败，已取消切换以防丢失',
+          detail: '浏览器本地存储空间可能已满或受限，建议先通过顶部「保存 → 保存工程文件 (.ecut.json)」备份。',
+        });
+        return;
+      }
+      setSavedSketches(res.library);
+      setIsDirty(false);
+      setPendingDocAction(null);
+      executePendingDocAction(action, res.record.name);
+    },
+    [activeSketchId, doc, executePendingDocAction, pendingDocAction]
+  );
+
+  const handleConfirmDiscardAndProceed = useCallback(() => {
+    const action = pendingDocAction;
+    if (!action) return;
+    setPendingDocAction(null);
+    executePendingDocAction(action);
+  }, [executePendingDocAction, pendingDocAction]);
 
   // Helper to verify active layer is editable before drawing new geometry
   const ensureActiveLayerDrawable = useCallback((): LayerId | null => {
@@ -1860,15 +1964,15 @@ export default function App() {
         activeSketchId={activeSketchId}
         savedSketches={savedSketches}
         isDirty={isDirty}
-        onSelectPreset={handleSelectPreset}
-        onSelectSavedSketch={handleOpenSavedSketch}
+        onSelectPreset={(preset) => requestDocAction({ kind: 'PRESET', preset })}
+        onSelectSavedSketch={(record) => requestDocAction({ kind: 'SAVED_SKETCH', record })}
         onOpenSketchLibrary={() => setShowLibraryModal(true)}
         onRenameDocument={handleRenameDocument}
-        onNewSketch={handleNewSketch}
+        onNewSketch={() => requestDocAction({ kind: 'NEW_SKETCH' })}
         onSaveSketch={handleSaveSketch}
         onSaveSketchAs={handleSaveSketchAs}
         onDownloadProjectFile={() => handleDownloadProjectFile()}
-        onImportFile={handleImportFile}
+        onImportFile={(file) => requestDocAction({ kind: 'IMPORT_FILE', file })}
         onOpenExportModal={() => setShowArchiveModal(true)}
         onRunAutoConstrain={handleRunAutoConstrain}
         onOpenGuide={() => setShowGuideModal(true)}
@@ -2059,8 +2163,8 @@ export default function App() {
           autoReport={autoReport}
           onRunAutoConstrain={handleRunAutoConstrain}
           onScaleDocument={handleScaleDocument}
-          onImportFile={handleImportFile}
-          onSelectPreset={handleSelectPreset}
+          onImportFile={(file) => requestDocAction({ kind: 'IMPORT_FILE', file })}
+          onSelectPreset={(preset) => requestDocAction({ kind: 'PRESET', preset })}
           onOpenSchemaModal={() => setShowSchemaModal(true)}
           diagnosisReport={diagnosisReport}
           focusedDiagnosisIssueId={focusedDiagnosisIssueId}
@@ -2102,7 +2206,7 @@ export default function App() {
           currentDocName={doc.name}
           isDirty={isDirty}
           onClose={() => setShowLibraryModal(false)}
-          onOpenSketch={handleOpenSavedSketch}
+          onOpenSketch={(record) => requestDocAction({ kind: 'SAVED_SKETCH', record })}
           onSaveCurrent={handleSaveSketch}
           onSaveAsCopy={handleSaveSketchAs}
           onRenameSketch={handleRenameLibrarySketch}
@@ -2125,6 +2229,18 @@ export default function App() {
                 `已生成文件 ${filename}，包含 ${Object.keys(doc.entities).length} 项图元与 ${Object.keys(doc.constraints).length} 项参数化约束。`,
             });
           }}
+        />
+      )}
+      {pendingDocAction && (
+        <UnsavedChangesModal
+          currentDocName={doc.name}
+          entityCount={Object.keys(doc.entities).length}
+          constraintCount={Object.keys(doc.constraints).length}
+          isExistingSavedSketch={activeSketchId !== null}
+          pendingAction={pendingDocAction}
+          onSaveAndProceed={handleConfirmSaveAndProceed}
+          onDiscardAndProceed={handleConfirmDiscardAndProceed}
+          onCancel={() => setPendingDocAction(null)}
         />
       )}
     </div>

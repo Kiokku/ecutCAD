@@ -2369,6 +2369,100 @@ test('Left ToolRail guide dataset covers every ToolMode and bottom edit action w
   assert.equal(getAdjacentToolGuideId('MIRROR', 'prev'), 'ROTATE');
 });
 
+import { describePendingAction, shouldPromptUnsavedChanges } from './unsavedGuard';
+import { PRESET_BLUEPRINTS } from './importer';
+
+test('Unsaved changes guard protects new drafts, restored untitled drafts, and modified sketches while skipping empty/clean switches', () => {
+  const emptyDoc = createEmptyDocument('新建零件草图');
+  const draftDoc = createEmptyDocument('新建零件草图');
+  const dp1 = addPoint(draftDoc, 0, 0);
+  const dp2 = addPoint(draftDoc, 60, 0);
+  addLine(draftDoc, dp1, dp2);
+  const presetTarget = PRESET_BLUEPRINTS[0];
+
+  // 1. Clean blank new sketch -> no prompt
+  assert.equal(
+    shouldPromptUnsavedChanges(
+      { doc: emptyDoc, isDirty: false, activeSketchId: null, activePresetId: null },
+      { kind: 'PRESET', preset: presetTarget }
+    ),
+    false
+  );
+
+  // 2. New sketch after drawing a line -> MUST prompt!
+  assert.equal(
+    shouldPromptUnsavedChanges(
+      { doc: draftDoc, isDirty: true, activeSketchId: null, activePresetId: null },
+      { kind: 'PRESET', preset: presetTarget }
+    ),
+    true
+  );
+
+  // 3. Restored untitled draft after browser refresh (isDirty=false, no activeSketchId/preset, has geometry) -> MUST still prompt!
+  assert.equal(
+    shouldPromptUnsavedChanges(
+      { doc: draftDoc, isDirty: false, activeSketchId: null, activePresetId: null },
+      { kind: 'NEW_SKETCH' }
+    ),
+    true
+  );
+
+  // 4. Untitled draft where user drew then deleted everything -> nothing to lose -> no prompt
+  assert.equal(
+    shouldPromptUnsavedChanges(
+      { doc: emptyDoc, isDirty: true, activeSketchId: null, activePresetId: null },
+      { kind: 'PRESET', preset: presetTarget }
+    ),
+    false
+  );
+
+  // 5. Clean preset -> no prompt; modified preset -> prompts
+  const bracket = buildParametricBracket();
+  assert.equal(
+    shouldPromptUnsavedChanges(
+      { doc: bracket, isDirty: false, activeSketchId: null, activePresetId: 'bracket' },
+      { kind: 'NEW_SKETCH' }
+    ),
+    false
+  );
+  assert.equal(
+    shouldPromptUnsavedChanges(
+      { doc: bracket, isDirty: true, activeSketchId: null, activePresetId: 'bracket' },
+      { kind: 'NEW_SKETCH' }
+    ),
+    true
+  );
+
+  // 6. Clean saved sketch -> no prompt; modified saved sketch -> prompts
+  assert.equal(
+    shouldPromptUnsavedChanges(
+      { doc: draftDoc, isDirty: false, activeSketchId: 'sketch_1', activePresetId: null },
+      { kind: 'PRESET', preset: presetTarget }
+    ),
+    false
+  );
+  assert.equal(
+    shouldPromptUnsavedChanges(
+      { doc: draftDoc, isDirty: true, activeSketchId: 'sketch_1', activePresetId: null },
+      { kind: 'PRESET', preset: presetTarget }
+    ),
+    true
+  );
+
+  // 7. Action copy descriptors match each action kind
+  assert.equal(describePendingAction({ kind: 'NEW_SKETCH' }).saveButtonLabel, '保存并新建');
+  assert.equal(
+    describePendingAction({ kind: 'PRESET', preset: presetTarget }).saveButtonLabel,
+    '保存并切换'
+  );
+  assert.ok(
+    describePendingAction({ kind: 'PRESET', preset: presetTarget }).targetSummary.includes(
+      presetTarget.name
+    )
+  );
+});
+
+
 
 
 
