@@ -1,23 +1,38 @@
 /**
  * Parametric 2D Geometric Constraint Solver & Over-Constraint Interception Engine
  *
- * Modeled after open-source CAD kernels (SolveSpace / FreeCAD PlaneGCS / D-Cubed):
- * 1. Builds parameter vector q = [x_i, y_i, ..., r_k, ...]
- * 2. Evaluates smooth constraint residual equations F(q) = 0 (including implicit ARC radius consistency)
- * 3. Computes numerical Jacobian J(q) via central differences
- * 4. Solves F(q) = 0 with damped Levenberg-Marquardt / Gauss-Newton iterations
- * 5. Detects BOTH redundant over-constraints (linear dependency in Jacobian with 0 residual,
- *    e.g., L1 ⊥ L2 and L1 ∥ L3 => L2 ⊥ L3 is redundant!) AND contradictory over-constraints
- *    (unsatisfiable residual or incompatible equations), returning the exact minimal
- *    implying/conflicting constraint chain.
+ * Upgraded Architecture:
+ * 1. Formula & Parameter Evaluation: Resolves named variables (W, H, ...) and
+ *    dimensional formulas (e.g. "W / 2", "sqrt(W^2 + H^2)") in topological order.
+ * 2. Lightweight Symbolic Expression DAG + Exact Reverse-Mode Analytic Jacobian:
+ *    Every constraint compiles into a `SymExpr` DAG; exact residuals and sparse
+ *    analytic gradients df/dq_j are computed in a single forward+reverse pass.
+ * 3. Connected-Component Block Decomposition: Partitions independent sketch islands
+ *    into decoupled equation/variable blocks via exact `SymExpr.depVars` sparsity.
+ * 4. Householder QR + Jacobi-SVD Levenberg-Marquardt: Solves each block via
+ *    augmented Householder QR without forming J^T J, falling back to Jacobi-SVD
+ *    on near-singular / ill-conditioned tangent configurations.
+ * 5. Over-Constraint Interception Gate: Detects redundant and contradictory
+ *    constraints via analytic row-space analysis and non-degeneracy verification.
  */
 
+import {
+  evaluateDocumentFormulas,
+  evaluateFormula,
+  evalSymValue,
+  evalSymValueAndGrad,
+  isFormulaInput,
+  isValidParameterName,
+  SymBuilder,
+  SymExpr,
+} from './expressions';
 import {
   computeRowSpaceBasis,
   computeSegmentAngleGeometry,
   findMinimalSpanningSubset,
   orthogonalResidualNorm,
-  solveLinearSystem,
+  solveDampedLeastSquaresQR,
+  solveLeastSquaresSVD,
 } from './math';
 import {
   ArcEntity,
@@ -78,7 +93,7 @@ function computeSubsetDof(basis: number[][], indices: number[]): number {
   return computeRowSpaceBasis(G, 1e-3).rank;
 }
 
-interface ParamMap {
+export interface ParamMap {
   /** Total scalar parameters */
   count: number;
   pointX: Record<PointId, number>;
@@ -95,14 +110,24 @@ export interface SoftPullTarget {
   weight?: number;
 }
 
-interface EquationSpec {
+export interface EquationSpec {
   /** Which constraint produced this equation (null for intrinsic entity equations like arc radius) */
   constraintId: ConstraintId | null;
-  evalResidual: (q: number[]) => number;
+  /** Symbolic expression DAG representing residual f(q) = 0 */
+  sym: SymExpr;
   weight: number;
+  /** Whether this equation is a hard geometric/dimensional constraint (false for soft drag pulls) */
+  isHard: boolean;
 }
 
-function buildParamMap(doc: CadDocument): ParamMap {
+interface ConnectedBlock {
+  vars: number[];
+  varToCol: Int32Array;
+  eqs: EquationSpec[];
+  hardEqs: EquationSpec[];
+}
+
+export function buildParamMap(doc: CadDocument): ParamMap {
   const pointX: Record<PointId, number> = {};
   const pointY: Record<PointId, number> = {};
   const entityR: Record<EntityId, number> = {};
@@ -143,12 +168,8 @@ function buildParamMap(doc: CadDocument): ParamMap {
   return { count: q0.length, pointX, pointY, entityR, q0 };
 }
 
-function getPt(q: number[], pm: ParamMap, pid: PointId): { x: number; y: number } {
-  return { x: q[pm.pointX[pid]], y: q[pm.pointY[pid]] };
-}
-
 /**
- * Compile a single constraint into 1 or 2 smooth residual equations f(q) = 0.
+ * Compile a single constraint into 1 or 2 symbolic residual equations f(q) = 0.
  * All angular/direction residuals are normalized by line length so Jacobian rows are well-scaled.
  */
 function compileConstraintEquations(
@@ -157,8 +178,8 @@ function compileConstraintEquations(
   c: CadConstraint
 ): EquationSpec[] {
   const eqs: EquationSpec[] = [];
-  const push = (fn: (q: number[]) => number, weight = 1.0) => {
-    eqs.push({ constraintId: c.id, evalResidual: fn, weight });
+  const pushSym = (sym: SymExpr, weight = 1.0) => {
+    eqs.push({ constraintId: c.id, sym, weight, isHard: true });
   };
 
   const getLine = (idx: number): LineEntity | null => {
@@ -170,26 +191,27 @@ function compileConstraintEquations(
     return e && (e.type === 'CIRCLE' || e.type === 'ARC') ? e : null;
   };
 
+  const ptNodes = (b: SymBuilder, pid: PointId): { x: number; y: number } => ({
+    x: b.var(pm.pointX[pid]),
+    y: b.var(pm.pointY[pid]),
+  });
+
   switch (c.type) {
     case 'HORIZONTAL': {
       const l = getLine(0);
       if (!l) break;
-      push((q) => {
-        const a = getPt(q, pm, l.p1);
-        const b = getPt(q, pm, l.p2);
-        return b.y - a.y;
-      });
+      const b = new SymBuilder();
+      const root = b.sub(b.var(pm.pointY[l.p2]), b.var(pm.pointY[l.p1]));
+      pushSym(b.build(root));
       break;
     }
 
     case 'VERTICAL': {
       const l = getLine(0);
       if (!l) break;
-      push((q) => {
-        const a = getPt(q, pm, l.p1);
-        const b = getPt(q, pm, l.p2);
-        return b.x - a.x;
-      });
+      const b = new SymBuilder();
+      const root = b.sub(b.var(pm.pointX[l.p2]), b.var(pm.pointX[l.p1]));
+      pushSym(b.build(root));
       break;
     }
 
@@ -197,19 +219,20 @@ function compileConstraintEquations(
       const l1 = getLine(0);
       const l2 = getLine(1);
       if (!l1 || !l2) break;
-      push((q) => {
-        const a1 = getPt(q, pm, l1.p1);
-        const a2 = getPt(q, pm, l1.p2);
-        const b1 = getPt(q, pm, l2.p1);
-        const b2 = getPt(q, pm, l2.p2);
-        const dx1 = a2.x - a1.x;
-        const dy1 = a2.y - a1.y;
-        const dx2 = b2.x - b1.x;
-        const dy2 = b2.y - b1.y;
-        const len1 = Math.max(1e-4, Math.hypot(dx1, dy1));
-        const len2 = Math.max(1e-4, Math.hypot(dx2, dy2));
-        return ((dx1 * dy2 - dy1 * dx2) / (len1 * len2)) * 50;
-      });
+      const b = new SymBuilder();
+      const a1 = ptNodes(b, l1.p1);
+      const a2 = ptNodes(b, l1.p2);
+      const b1 = ptNodes(b, l2.p1);
+      const b2 = ptNodes(b, l2.p2);
+      const dx1 = b.sub(a2.x, a1.x);
+      const dy1 = b.sub(a2.y, a1.y);
+      const dx2 = b.sub(b2.x, b1.x);
+      const dy2 = b.sub(b2.y, b1.y);
+      const len1 = b.hypot(dx1, dy1, 1e-8);
+      const len2 = b.hypot(dx2, dy2, 1e-8);
+      const cross = b.sub(b.mul(dx1, dy2), b.mul(dy1, dx2));
+      const root = b.scale(b.div(cross, b.mul(len1, len2)), 50);
+      pushSym(b.build(root));
       break;
     }
 
@@ -217,19 +240,20 @@ function compileConstraintEquations(
       const l1 = getLine(0);
       const l2 = getLine(1);
       if (!l1 || !l2) break;
-      push((q) => {
-        const a1 = getPt(q, pm, l1.p1);
-        const a2 = getPt(q, pm, l1.p2);
-        const b1 = getPt(q, pm, l2.p1);
-        const b2 = getPt(q, pm, l2.p2);
-        const dx1 = a2.x - a1.x;
-        const dy1 = a2.y - a1.y;
-        const dx2 = b2.x - b1.x;
-        const dy2 = b2.y - b1.y;
-        const len1 = Math.max(1e-4, Math.hypot(dx1, dy1));
-        const len2 = Math.max(1e-4, Math.hypot(dx2, dy2));
-        return ((dx1 * dx2 + dy1 * dy2) / (len1 * len2)) * 50;
-      });
+      const b = new SymBuilder();
+      const a1 = ptNodes(b, l1.p1);
+      const a2 = ptNodes(b, l1.p2);
+      const b1 = ptNodes(b, l2.p1);
+      const b2 = ptNodes(b, l2.p2);
+      const dx1 = b.sub(a2.x, a1.x);
+      const dy1 = b.sub(a2.y, a1.y);
+      const dx2 = b.sub(b2.x, b1.x);
+      const dy2 = b.sub(b2.y, b1.y);
+      const len1 = b.hypot(dx1, dy1, 1e-8);
+      const len2 = b.hypot(dx2, dy2, 1e-8);
+      const dot = b.add(b.mul(dx1, dx2), b.mul(dy1, dy2));
+      const root = b.scale(b.div(dot, b.mul(len1, len2)), 50);
+      pushSym(b.build(root));
       break;
     }
 
@@ -238,25 +262,29 @@ function compileConstraintEquations(
       const l2 = getLine(1);
       if (!l1 || !l2) break;
       // Equation 1: b1 lies on infinite line l1
-      push((q) => {
-        const a1 = getPt(q, pm, l1.p1);
-        const a2 = getPt(q, pm, l1.p2);
-        const b1 = getPt(q, pm, l2.p1);
-        const dx1 = a2.x - a1.x;
-        const dy1 = a2.y - a1.y;
-        const len1 = Math.max(1e-4, Math.hypot(dx1, dy1));
-        return ((b1.x - a1.x) * dy1 - (b1.y - a1.y) * dx1) / len1;
-      });
+      {
+        const b = new SymBuilder();
+        const a1 = ptNodes(b, l1.p1);
+        const a2 = ptNodes(b, l1.p2);
+        const p = ptNodes(b, l2.p1);
+        const dx1 = b.sub(a2.x, a1.x);
+        const dy1 = b.sub(a2.y, a1.y);
+        const len1 = b.hypot(dx1, dy1, 1e-8);
+        const num = b.sub(b.mul(b.sub(p.x, a1.x), dy1), b.mul(b.sub(p.y, a1.y), dx1));
+        pushSym(b.build(b.div(num, len1)));
+      }
       // Equation 2: b2 lies on infinite line l1
-      push((q) => {
-        const a1 = getPt(q, pm, l1.p1);
-        const a2 = getPt(q, pm, l1.p2);
-        const b2 = getPt(q, pm, l2.p2);
-        const dx1 = a2.x - a1.x;
-        const dy1 = a2.y - a1.y;
-        const len1 = Math.max(1e-4, Math.hypot(dx1, dy1));
-        return ((b2.x - a1.x) * dy1 - (b2.y - a1.y) * dx1) / len1;
-      });
+      {
+        const b = new SymBuilder();
+        const a1 = ptNodes(b, l1.p1);
+        const a2 = ptNodes(b, l1.p2);
+        const p = ptNodes(b, l2.p2);
+        const dx1 = b.sub(a2.x, a1.x);
+        const dy1 = b.sub(a2.y, a1.y);
+        const len1 = b.hypot(dx1, dy1, 1e-8);
+        const num = b.sub(b.mul(b.sub(p.x, a1.x), dy1), b.mul(b.sub(p.y, a1.y), dx1));
+        pushSym(b.build(b.div(num, len1)));
+      }
       break;
     }
 
@@ -264,8 +292,14 @@ function compileConstraintEquations(
       if (!c.points || c.points.length < 2) break;
       const [p1, p2] = c.points;
       if (pm.pointX[p1] === undefined || pm.pointX[p2] === undefined) break;
-      push((q) => q[pm.pointX[p1]] - q[pm.pointX[p2]]);
-      push((q) => q[pm.pointY[p1]] - q[pm.pointY[p2]]);
+      {
+        const b = new SymBuilder();
+        pushSym(b.build(b.sub(b.var(pm.pointX[p1]), b.var(pm.pointX[p2]))));
+      }
+      {
+        const b = new SymBuilder();
+        pushSym(b.build(b.sub(b.var(pm.pointY[p1]), b.var(pm.pointY[p2]))));
+      }
       break;
     }
 
@@ -274,8 +308,14 @@ function compileConstraintEquations(
       const r2 = getRound(1);
       if (!r1 || !r2) break;
       if (r1.center === r2.center) break;
-      push((q) => q[pm.pointX[r1.center]] - q[pm.pointX[r2.center]]);
-      push((q) => q[pm.pointY[r1.center]] - q[pm.pointY[r2.center]]);
+      {
+        const b = new SymBuilder();
+        pushSym(b.build(b.sub(b.var(pm.pointX[r1.center]), b.var(pm.pointX[r2.center]))));
+      }
+      {
+        const b = new SymBuilder();
+        pushSym(b.build(b.sub(b.var(pm.pointY[r1.center]), b.var(pm.pointY[r2.center]))));
+      }
       break;
     }
 
@@ -291,9 +331,8 @@ function compileConstraintEquations(
         const line = (e1.type === 'LINE' ? e1 : e2) as LineEntity;
         const round = (e1.type === 'LINE' ? e2 : e1) as CircleEntity | ArcEntity;
 
-        // If an ARC shares an endpoint with the LINE (classic fillet tangency),
-        // point-to-line distance has a degenerate gradient parallel to the arc radius invariant!
-        // Standard CAD kernel formulation (PlaneGCS/SolveSpace): radius vector (sharedPt - center) ⊥ line!
+        // If an ARC shares an endpoint with the LINE (fillet tangency),
+        // radius vector (sharedPt - center) ⊥ line avoids degenerate Jacobian rows!
         let sharedPt: PointId | null = null;
         if (round.type === 'ARC') {
           if (line.p1 === round.p1 || line.p2 === round.p1) sharedPt = round.p1;
@@ -301,22 +340,21 @@ function compileConstraintEquations(
         }
 
         if (sharedPt) {
-          const sp = sharedPt;
-          push((q) => {
-            const a = getPt(q, pm, line.p1);
-            const b = getPt(q, pm, line.p2);
-            const ctr = getPt(q, pm, round.center);
-            const tPt = getPt(q, pm, sp);
-            const dx = b.x - a.x;
-            const dy = b.y - a.y;
-            const rx = tPt.x - ctr.x;
-            const ry = tPt.y - ctr.y;
-            const lenL = Math.max(1e-4, Math.hypot(dx, dy));
-            const lenR = Math.max(1e-4, Math.hypot(rx, ry));
-            return ((dx * rx + dy * ry) / (lenL * lenR)) * 50;
-          });
+          const b = new SymBuilder();
+          const a = ptNodes(b, line.p1);
+          const pb = ptNodes(b, line.p2);
+          const ctr = ptNodes(b, round.center);
+          const tPt = ptNodes(b, sharedPt);
+          const dx = b.sub(pb.x, a.x);
+          const dy = b.sub(pb.y, a.y);
+          const rx = b.sub(tPt.x, ctr.x);
+          const ry = b.sub(tPt.y, ctr.y);
+          const lenL = b.hypot(dx, dy, 1e-8);
+          const lenR = b.hypot(rx, ry, 1e-8);
+          const dot = b.add(b.mul(dx, rx), b.mul(dy, ry));
+          pushSym(b.build(b.scale(b.div(dot, b.mul(lenL, lenR)), 50)));
         } else {
-          // Non-endpoint tangency: signed perpendicular distance from center to line equals ±r
+          // Signed perpendicular distance from center to line equals ±r
           const a0 = doc.points[line.p1];
           const b0 = doc.points[line.p2];
           const c0 = doc.points[round.center];
@@ -326,17 +364,20 @@ function compileConstraintEquations(
           const signed0 = ((c0.x - a0.x) * dy0 - (c0.y - a0.y) * dx0) / len0;
           const sign = signed0 >= 0 ? 1 : -1;
 
-          push((q) => {
-            const a = getPt(q, pm, line.p1);
-            const b = getPt(q, pm, line.p2);
-            const ctr = getPt(q, pm, round.center);
-            const r = q[pm.entityR[round.id]];
-            const dx = b.x - a.x;
-            const dy = b.y - a.y;
-            const len = Math.max(1e-4, Math.hypot(dx, dy));
-            const signedDist = ((ctr.x - a.x) * dy - (ctr.y - a.y) * dx) / len;
-            return signedDist - sign * r;
-          });
+          const b = new SymBuilder();
+          const a = ptNodes(b, line.p1);
+          const pb = ptNodes(b, line.p2);
+          const ctr = ptNodes(b, round.center);
+          const r = b.var(pm.entityR[round.id]);
+          const dx = b.sub(pb.x, a.x);
+          const dy = b.sub(pb.y, a.y);
+          const len = b.hypot(dx, dy, 1e-8);
+          const signedDist = b.div(
+            b.sub(b.mul(b.sub(ctr.x, a.x), dy), b.mul(b.sub(ctr.y, a.y), dx)),
+            len
+          );
+          const root = sign > 0 ? b.sub(signedDist, r) : b.add(signedDist, r);
+          pushSym(b.build(root));
         }
       } else if (
         (e1.type === 'CIRCLE' || e1.type === 'ARC') &&
@@ -345,15 +386,17 @@ function compileConstraintEquations(
         const c1 = doc.points[e1.center];
         const c2 = doc.points[e2.center];
         const d0 = Math.hypot(c2.x - c1.x, c2.y - c1.y);
-        const internal = Math.abs(d0 - Math.abs(e1.radius - e2.radius)) < Math.abs(d0 - (e1.radius + e2.radius));
-        push((q) => {
-          const p1 = getPt(q, pm, e1.center);
-          const p2 = getPt(q, pm, e2.center);
-          const r1 = q[pm.entityR[e1.id]];
-          const r2 = q[pm.entityR[e2.id]];
-          const d = Math.hypot(p2.x - p1.x, p2.y - p1.y);
-          return internal ? d - Math.abs(r1 - r2) : d - (r1 + r2);
-        });
+        const internal =
+          Math.abs(d0 - Math.abs(e1.radius - e2.radius)) < Math.abs(d0 - (e1.radius + e2.radius));
+
+        const b = new SymBuilder();
+        const p1 = ptNodes(b, e1.center);
+        const p2 = ptNodes(b, e2.center);
+        const r1 = b.var(pm.entityR[e1.id]);
+        const r2 = b.var(pm.entityR[e2.id]);
+        const d = b.hypot(b.sub(p2.x, p1.x), b.sub(p2.y, p1.y), 1e-8);
+        const target = internal ? b.abs(b.sub(r1, r2)) : b.add(r1, r2);
+        pushSym(b.build(b.sub(d, target)));
       }
       break;
     }
@@ -363,18 +406,20 @@ function compileConstraintEquations(
       const e2 = doc.entities[c.entities[1]];
       if (!e1 || !e2) break;
       if (e1.type === 'LINE' && e2.type === 'LINE') {
-        push((q) => {
-          const a1 = getPt(q, pm, e1.p1);
-          const a2 = getPt(q, pm, e1.p2);
-          const b1 = getPt(q, pm, e2.p1);
-          const b2 = getPt(q, pm, e2.p2);
-          return Math.hypot(a2.x - a1.x, a2.y - a1.y) - Math.hypot(b2.x - b1.x, b2.y - b1.y);
-        });
+        const b = new SymBuilder();
+        const a1 = ptNodes(b, e1.p1);
+        const a2 = ptNodes(b, e1.p2);
+        const b1 = ptNodes(b, e2.p1);
+        const b2 = ptNodes(b, e2.p2);
+        const len1 = b.hypot(b.sub(a2.x, a1.x), b.sub(a2.y, a1.y), 1e-8);
+        const len2 = b.hypot(b.sub(b2.x, b1.x), b.sub(b2.y, b1.y), 1e-8);
+        pushSym(b.build(b.sub(len1, len2)));
       } else if (
         (e1.type === 'CIRCLE' || e1.type === 'ARC') &&
         (e2.type === 'CIRCLE' || e2.type === 'ARC')
       ) {
-        push((q) => q[pm.entityR[e1.id]] - q[pm.entityR[e2.id]]);
+        const b = new SymBuilder();
+        pushSym(b.build(b.sub(b.var(pm.entityR[e1.id]), b.var(pm.entityR[e2.id]))));
       }
       break;
     }
@@ -385,29 +430,33 @@ function compileConstraintEquations(
       const [pA, pB] = c.points;
       if (pA === pB || pm.pointX[pA] === undefined || pm.pointX[pB] === undefined) break;
       // Equation 1: Midpoint of (pA, pB) lies on the infinite symmetry axis line
-      push((q) => {
-        const a1 = getPt(q, pm, axis.p1);
-        const a2 = getPt(q, pm, axis.p2);
-        const ptA = getPt(q, pm, pA);
-        const ptB = getPt(q, pm, pB);
-        const dx = a2.x - a1.x;
-        const dy = a2.y - a1.y;
-        const len = Math.max(1e-4, Math.hypot(dx, dy));
-        const mx = (ptA.x + ptB.x) * 0.5;
-        const my = (ptA.y + ptB.y) * 0.5;
-        return ((mx - a1.x) * dy - (my - a1.y) * dx) / len;
-      });
+      {
+        const b = new SymBuilder();
+        const a1 = ptNodes(b, axis.p1);
+        const a2 = ptNodes(b, axis.p2);
+        const ptA = ptNodes(b, pA);
+        const ptB = ptNodes(b, pB);
+        const dx = b.sub(a2.x, a1.x);
+        const dy = b.sub(a2.y, a1.y);
+        const len = b.hypot(dx, dy, 1e-8);
+        const mx = b.scale(b.add(ptA.x, ptB.x), 0.5);
+        const my = b.scale(b.add(ptA.y, ptB.y), 0.5);
+        const num = b.sub(b.mul(b.sub(mx, a1.x), dy), b.mul(b.sub(my, a1.y), dx));
+        pushSym(b.build(b.div(num, len)));
+      }
       // Equation 2: Vector (pB - pA) is perpendicular to the symmetry axis line
-      push((q) => {
-        const a1 = getPt(q, pm, axis.p1);
-        const a2 = getPt(q, pm, axis.p2);
-        const ptA = getPt(q, pm, pA);
-        const ptB = getPt(q, pm, pB);
-        const dx = a2.x - a1.x;
-        const dy = a2.y - a1.y;
-        const len = Math.max(1e-4, Math.hypot(dx, dy));
-        return ((ptB.x - ptA.x) * dx + (ptB.y - ptA.y) * dy) / len;
-      });
+      {
+        const b = new SymBuilder();
+        const a1 = ptNodes(b, axis.p1);
+        const a2 = ptNodes(b, axis.p2);
+        const ptA = ptNodes(b, pA);
+        const ptB = ptNodes(b, pB);
+        const dx = b.sub(a2.x, a1.x);
+        const dy = b.sub(a2.y, a1.y);
+        const len = b.hypot(dx, dy, 1e-8);
+        const num = b.add(b.mul(b.sub(ptB.x, ptA.x), dx), b.mul(b.sub(ptB.y, ptA.y), dy));
+        pushSym(b.build(b.div(num, len)));
+      }
       break;
     }
 
@@ -424,10 +473,12 @@ function compileConstraintEquations(
       const { dx, dy } = c.offsetVec;
       const axis = c.offsetAxis ?? 'XY';
       if (axis === 'XY' || axis === 'X') {
-        push((q) => q[pm.pointX[clonePid]] - q[pm.pointX[srcPid]] - dx);
+        const b = new SymBuilder();
+        pushSym(b.build(b.addConst(b.sub(b.var(pm.pointX[clonePid]), b.var(pm.pointX[srcPid])), -dx)));
       }
       if (axis === 'XY' || axis === 'Y') {
-        push((q) => q[pm.pointY[clonePid]] - q[pm.pointY[srcPid]] - dy);
+        const b = new SymBuilder();
+        pushSym(b.build(b.addConst(b.sub(b.var(pm.pointY[clonePid]), b.var(pm.pointY[srcPid])), -dy)));
       }
       break;
     }
@@ -437,8 +488,14 @@ function compileConstraintEquations(
       if (!pid || pm.pointX[pid] === undefined) break;
       const fx = c.fixedPos?.x ?? doc.points[pid].x;
       const fy = c.fixedPos?.y ?? doc.points[pid].y;
-      push((q) => q[pm.pointX[pid]] - fx);
-      push((q) => q[pm.pointY[pid]] - fy);
+      {
+        const b = new SymBuilder();
+        pushSym(b.build(b.addConst(b.var(pm.pointX[pid]), -fx)));
+      }
+      {
+        const b = new SymBuilder();
+        pushSym(b.build(b.addConst(b.var(pm.pointY[pid]), -fy)));
+      }
       break;
     }
 
@@ -447,24 +504,24 @@ function compileConstraintEquations(
       if (c.points && c.points.length === 2) {
         const [p1, p2] = c.points;
         if (pm.pointX[p1] === undefined || pm.pointX[p2] === undefined) break;
-        push((q) => {
-          const a = getPt(q, pm, p1);
-          const b = getPt(q, pm, p2);
-          return Math.hypot(b.x - a.x, b.y - a.y) - val;
-        });
+        const b = new SymBuilder();
+        const a = ptNodes(b, p1);
+        const pb = ptNodes(b, p2);
+        const dist = b.hypot(b.sub(pb.x, a.x), b.sub(pb.y, a.y), 1e-8);
+        pushSym(b.build(b.addConst(dist, -val)));
       } else if (c.entities.length === 1) {
         const l = getLine(0);
         if (!l) break;
-        push((q) => {
-          const a = getPt(q, pm, l.p1);
-          const b = getPt(q, pm, l.p2);
-          return Math.hypot(b.x - a.x, b.y - a.y) - val;
-        });
+        const b = new SymBuilder();
+        const a = ptNodes(b, l.p1);
+        const pb = ptNodes(b, l.p2);
+        const dist = b.hypot(b.sub(pb.x, a.x), b.sub(pb.y, a.y), 1e-8);
+        pushSym(b.build(b.addConst(dist, -val)));
       } else if (c.entities.length === 2) {
         const l1 = getLine(0);
         const l2 = getLine(1);
         if (l1 && l2) {
-          // Distance between parallel lines: signed perpendicular distance from midpoint of l2 to infinite line l1
+          // Signed perpendicular distance from midpoint of l2 to infinite line l1
           const a0 = doc.points[l1.p1];
           const b0 = doc.points[l1.p2];
           const m0x = (doc.points[l2.p1].x + doc.points[l2.p2].x) / 2;
@@ -475,29 +532,31 @@ function compileConstraintEquations(
           const signed0 = ((m0x - a0.x) * dy0 - (m0y - a0.y) * dx0) / len0;
           const sign = signed0 >= 0 ? 1 : -1;
 
-          push((q) => {
-            const a = getPt(q, pm, l1.p1);
-            const b = getPt(q, pm, l1.p2);
-            const c1 = getPt(q, pm, l2.p1);
-            const c2 = getPt(q, pm, l2.p2);
-            const mx = (c1.x + c2.x) / 2;
-            const my = (c1.y + c2.y) / 2;
-            const dx = b.x - a.x;
-            const dy = b.y - a.y;
-            const len = Math.max(1e-4, Math.hypot(dx, dy));
-            const signed = ((mx - a.x) * dy - (my - a.y) * dx) / len;
-            return signed - sign * val;
-          });
+          const b = new SymBuilder();
+          const a = ptNodes(b, l1.p1);
+          const pb = ptNodes(b, l1.p2);
+          const c1 = ptNodes(b, l2.p1);
+          const c2 = ptNodes(b, l2.p2);
+          const mx = b.scale(b.add(c1.x, c2.x), 0.5);
+          const my = b.scale(b.add(c1.y, c2.y), 0.5);
+          const dx = b.sub(pb.x, a.x);
+          const dy = b.sub(pb.y, a.y);
+          const len = b.hypot(dx, dy, 1e-8);
+          const signed = b.div(
+            b.sub(b.mul(b.sub(mx, a.x), dy), b.mul(b.sub(my, a.y), dx)),
+            len
+          );
+          pushSym(b.build(b.addConst(signed, -sign * val)));
         } else {
           // Center-to-center distance between two circles/arcs
           const r1 = getRound(0);
           const r2 = getRound(1);
           if (r1 && r2) {
-            push((q) => {
-              const p1 = getPt(q, pm, r1.center);
-              const p2 = getPt(q, pm, r2.center);
-              return Math.hypot(p2.x - p1.x, p2.y - p1.y) - val;
-            });
+            const b = new SymBuilder();
+            const p1 = ptNodes(b, r1.center);
+            const p2 = ptNodes(b, r2.center);
+            const dist = b.hypot(b.sub(p2.x, p1.x), b.sub(p2.y, p1.y), 1e-8);
+            pushSym(b.build(b.addConst(dist, -val)));
           }
         }
       }
@@ -508,7 +567,8 @@ function compileConstraintEquations(
       const rEnt = getRound(0);
       if (!rEnt) break;
       const val = Math.max(0.5, c.value ?? rEnt.radius);
-      push((q) => q[pm.entityR[rEnt.id]] - val);
+      const b = new SymBuilder();
+      pushSym(b.build(b.addConst(b.var(pm.entityR[rEnt.id]), -val)));
       break;
     }
 
@@ -516,7 +576,8 @@ function compileConstraintEquations(
       const rEnt = getRound(0);
       if (!rEnt) break;
       const val = Math.max(1, c.value ?? rEnt.radius * 2);
-      push((q) => 2 * q[pm.entityR[rEnt.id]] - val);
+      const b = new SymBuilder();
+      pushSym(b.build(b.addConst(b.scale(b.var(pm.entityR[rEnt.id]), 2), -val)));
       break;
     }
 
@@ -535,20 +596,20 @@ function compileConstraintEquations(
           : [1, 1]);
       const targetRad = ((c.value ?? 90) * Math.PI) / 180;
       const targetCos = Math.cos(targetRad);
-      push((q) => {
-        const a1 = getPt(q, pm, l1.p1);
-        const a2 = getPt(q, pm, l1.p2);
-        const b1 = getPt(q, pm, l2.p1);
-        const b2 = getPt(q, pm, l2.p2);
-        const dx1 = s1 * (a2.x - a1.x);
-        const dy1 = s1 * (a2.y - a1.y);
-        const dx2 = s2 * (b2.x - b1.x);
-        const dy2 = s2 * (b2.y - b1.y);
-        const len1 = Math.max(1e-4, Math.hypot(dx1, dy1));
-        const len2 = Math.max(1e-4, Math.hypot(dx2, dy2));
-        const curCos = (dx1 * dx2 + dy1 * dy2) / (len1 * len2);
-        return (curCos - targetCos) * 50;
-      });
+
+      const b = new SymBuilder();
+      const a1 = ptNodes(b, l1.p1);
+      const a2 = ptNodes(b, l1.p2);
+      const b1 = ptNodes(b, l2.p1);
+      const b2 = ptNodes(b, l2.p2);
+      const dx1 = b.scale(b.sub(a2.x, a1.x), s1);
+      const dy1 = b.scale(b.sub(a2.y, a1.y), s1);
+      const dx2 = b.scale(b.sub(b2.x, b1.x), s2);
+      const dy2 = b.scale(b.sub(b2.y, b1.y), s2);
+      const len1 = b.hypot(dx1, dy1, 1e-8);
+      const len2 = b.hypot(dx2, dy2, 1e-8);
+      const curCos = b.div(b.add(b.mul(dx1, dx2), b.mul(dy1, dy2)), b.mul(len1, len2));
+      pushSym(b.build(b.scale(b.addConst(curCos, -targetCos), 50)));
       break;
     }
   }
@@ -558,9 +619,9 @@ function compileConstraintEquations(
 
 /**
  * Compile all implicit entity consistency equations (e.g., Arc p1 & p2 must stay at distance `radius` from center)
- * plus all user/auto constraints.
+ * plus all user/auto constraints into symbolic DAG equations.
  */
-function compileAllEquations(
+export function compileAllEquations(
   doc: CadDocument,
   pm: ParamMap,
   extraConstraint?: CadConstraint
@@ -570,24 +631,34 @@ function compileAllEquations(
   // Implicit entity invariants for ARC: dist(p1, center) = r and dist(p2, center) = r
   for (const e of Object.values(doc.entities)) {
     if (e.type === 'ARC') {
-      eqs.push({
-        constraintId: null,
-        weight: 1.5,
-        evalResidual: (q) => {
-          const c = getPt(q, pm, e.center);
-          const p1 = getPt(q, pm, e.p1);
-          return Math.hypot(p1.x - c.x, p1.y - c.y) - q[pm.entityR[e.id]];
-        },
-      });
-      eqs.push({
-        constraintId: null,
-        weight: 1.5,
-        evalResidual: (q) => {
-          const c = getPt(q, pm, e.center);
-          const p2 = getPt(q, pm, e.p2);
-          return Math.hypot(p2.x - c.x, p2.y - c.y) - q[pm.entityR[e.id]];
-        },
-      });
+      {
+        const b = new SymBuilder();
+        const cx = b.var(pm.pointX[e.center]);
+        const cy = b.var(pm.pointY[e.center]);
+        const px = b.var(pm.pointX[e.p1]);
+        const py = b.var(pm.pointY[e.p1]);
+        const r = b.var(pm.entityR[e.id]);
+        eqs.push({
+          constraintId: null,
+          weight: 1.5,
+          isHard: true,
+          sym: b.build(b.sub(b.hypot(b.sub(px, cx), b.sub(py, cy), 1e-8), r)),
+        });
+      }
+      {
+        const b = new SymBuilder();
+        const cx = b.var(pm.pointX[e.center]);
+        const cy = b.var(pm.pointY[e.center]);
+        const px = b.var(pm.pointX[e.p2]);
+        const py = b.var(pm.pointY[e.p2]);
+        const r = b.var(pm.entityR[e.id]);
+        eqs.push({
+          constraintId: null,
+          weight: 1.5,
+          isHard: true,
+          sym: b.build(b.sub(b.hypot(b.sub(px, cx), b.sub(py, cy), 1e-8), r)),
+        });
+      }
     }
   }
 
@@ -602,8 +673,24 @@ function compileAllEquations(
     if (p.fixed && !explicitFixedPoints.has(p.id) && pm.pointX[p.id] !== undefined) {
       const fx = p.x;
       const fy = p.y;
-      eqs.push({ constraintId: null, weight: 1.0, evalResidual: (q) => q[pm.pointX[p.id]] - fx });
-      eqs.push({ constraintId: null, weight: 1.0, evalResidual: (q) => q[pm.pointY[p.id]] - fy });
+      {
+        const b = new SymBuilder();
+        eqs.push({
+          constraintId: null,
+          weight: 1.0,
+          isHard: true,
+          sym: b.build(b.addConst(b.var(pm.pointX[p.id]), -fx)),
+        });
+      }
+      {
+        const b = new SymBuilder();
+        eqs.push({
+          constraintId: null,
+          weight: 1.0,
+          isHard: true,
+          sym: b.build(b.addConst(b.var(pm.pointY[p.id]), -fy)),
+        });
+      }
     }
   }
 
@@ -616,34 +703,224 @@ function compileAllEquations(
   return eqs;
 }
 
-function evaluateResiduals(eqs: EquationSpec[], q: number[]): number[] {
-  return eqs.map((eq) => eq.evalResidual(q) * eq.weight);
-}
-
-function computeJacobian(eqs: EquationSpec[], q: number[]): number[][] {
+/**
+ * Compute exact analytic Jacobian matrix J (m x colCount) via reverse-mode AD
+ * over compiled symbolic expression DAGs.
+ */
+export function computeAnalyticJacobian(
+  eqs: EquationSpec[],
+  q: number[],
+  colCount: number = q.length,
+  varToCol: Int32Array | null = null
+): { r: number[]; J: number[][] } {
   const m = eqs.length;
-  const n = q.length;
-  const J: number[][] = Array.from({ length: m }, () => new Array<number>(n).fill(0));
-  const h = 1e-6;
-  const qTemp = [...q];
-
-  for (let j = 0; j < n; j++) {
-    const orig = qTemp[j];
-    qTemp[j] = orig + h;
-    const fPlus = eqs.map((eq) => eq.evalResidual(qTemp) * eq.weight);
-    qTemp[j] = orig - h;
-    const fMinus = eqs.map((eq) => eq.evalResidual(qTemp) * eq.weight);
-    qTemp[j] = orig;
-
-    for (let i = 0; i < m; i++) {
-      J[i][j] = (fPlus[i] - fMinus[i]) / (2 * h);
-    }
+  const r = new Array<number>(m);
+  const J: number[][] = Array.from({ length: m }, () => new Array<number>(colCount).fill(0));
+  for (let i = 0; i < m; i++) {
+    const eq = eqs[i];
+    const rawVal = evalSymValueAndGrad(eq.sym, q, eq.weight, J[i], varToCol);
+    r[i] = rawVal * eq.weight;
   }
-  return J;
+  return { r, J };
 }
 
 /**
- * Solve the constraint system via damped Gauss-Newton / Levenberg-Marquardt.
+ * Partition equations and variables into independent connected components (constraint islands)
+ * using Union-Find over each equation's exact sparse `depVars` list.
+ * Each block can be solved independently without cross-coupling.
+ */
+function decomposeIntoBlocks(eqs: EquationSpec[], totalParams: number): ConnectedBlock[] {
+  if (eqs.length === 0 || totalParams === 0) return [];
+
+  const parent = new Int32Array(totalParams);
+  const varActive = new Uint8Array(totalParams);
+  for (let i = 0; i < totalParams; i++) parent[i] = i;
+
+  const find = (x: number): number => {
+    let cur = x;
+    while (parent[cur] !== cur) {
+      parent[cur] = parent[parent[cur]];
+      cur = parent[cur];
+    }
+    return cur;
+  };
+  const union = (a: number, b: number) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[rb] = ra;
+  };
+
+  for (const eq of eqs) {
+    const deps = eq.sym.depVars;
+    if (deps.length === 0) continue;
+    const first = deps[0];
+    varActive[first] = 1;
+    for (let k = 1; k < deps.length; k++) {
+      varActive[deps[k]] = 1;
+      union(first, deps[k]);
+    }
+  }
+
+  const rootToVars = new Map<number, number[]>();
+  for (let v = 0; v < totalParams; v++) {
+    if (!varActive[v]) continue;
+    const r = find(v);
+    let list = rootToVars.get(r);
+    if (!list) {
+      list = [];
+      rootToVars.set(r, list);
+    }
+    list.push(v);
+  }
+
+  const rootToEqs = new Map<number, EquationSpec[]>();
+  for (const eq of eqs) {
+    if (eq.sym.depVars.length === 0) continue;
+    const r = find(eq.sym.depVars[0]);
+    let list = rootToEqs.get(r);
+    if (!list) {
+      list = [];
+      rootToEqs.set(r, list);
+    }
+    list.push(eq);
+  }
+
+  const blocks: ConnectedBlock[] = [];
+  for (const [root, vars] of rootToVars.entries()) {
+    const blockEqs = rootToEqs.get(root) ?? [];
+    if (blockEqs.length === 0) continue;
+    const varToCol = new Int32Array(totalParams).fill(-1);
+    for (let col = 0; col < vars.length; col++) {
+      varToCol[vars[col]] = col;
+    }
+    blocks.push({
+      vars,
+      varToCol,
+      eqs: blockEqs,
+      hardEqs: blockEqs.filter((e) => e.isHard),
+    });
+  }
+  return blocks;
+}
+
+/**
+ * Solve a single connected-component block via Levenberg-Marquardt with
+ * Householder QR damped least-squares (primary) and Jacobi-SVD (ill-conditioned fallback).
+ */
+function solveConnectedBlock(
+  block: ConnectedBlock,
+  q: number[],
+  radiusVarSet: Set<number>,
+  maxIterations: number,
+  tol: number,
+  hasSoftPulls: boolean
+): { iterations: number; maxResidual: number; usedSvd: boolean } {
+  const { vars, varToCol, eqs, hardEqs } = block;
+  const bn = vars.length;
+  if (bn === 0 || eqs.length === 0) {
+    return { iterations: 0, maxResidual: 0, usedSvd: false };
+  }
+
+  const computeHardMax = (vec: number[]) => {
+    let mx = 0;
+    for (const eq of hardEqs) {
+      const v = Math.abs(evalSymValue(eq.sym, vec));
+      if (v > mx) mx = v;
+    }
+    return mx;
+  };
+
+  const computeCost = (vec: number[]) => {
+    let s = 0;
+    for (const eq of eqs) {
+      const r = evalSymValue(eq.sym, vec) * eq.weight;
+      s += r * r;
+    }
+    return 0.5 * s;
+  };
+
+  let lambda = 1e-4;
+  let currentCost = computeCost(q);
+  let maxResidual = computeHardMax(q);
+  let iterations = 0;
+  let usedSvd = false;
+  let consecutiveRejects = 0;
+
+  const qTrial = [...q];
+
+  for (let iter = 0; iter < maxIterations; iter++) {
+    iterations = iter + 1;
+    if (maxResidual < tol && !hasSoftPulls) break;
+
+    const { r, J } = computeAnalyticJacobian(eqs, q, bn, varToCol);
+
+    // Primary: Householder QR on augmented [J; sqrt(lambda) I] (preserves kappa(J))
+    // Fallback: Jacobi-SVD damped least-squares if QR fails or stalling on near-singular tangent
+    let dq: number[] | null = null;
+    if (consecutiveRejects >= 3 && bn <= 40) {
+      dq = solveLeastSquaresSVD(J, r, lambda);
+      usedSvd = true;
+    } else {
+      dq = solveDampedLeastSquaresQR(J, r, lambda);
+      if (!dq) {
+        dq = solveLeastSquaresSVD(J, r, lambda);
+        usedSvd = true;
+      }
+    }
+
+    if (!dq) {
+      lambda = Math.min(1e4, lambda * 10);
+      consecutiveRejects++;
+      continue;
+    }
+
+    // Clamp single step norm to prevent wild jumps on large dimension edits
+    let stepNormSq = 0;
+    for (let j = 0; j < bn; j++) stepNormSq += dq[j] * dq[j];
+    const stepNorm = Math.sqrt(stepNormSq);
+    const scale = stepNorm > 250 ? 250 / stepNorm : 1;
+
+    for (let j = 0; j < bn; j++) {
+      const gIdx = vars[j];
+      let nextVal = q[gIdx] + dq[j] * scale;
+      if (radiusVarSet.has(gIdx) && nextVal < 1.0) {
+        nextVal = 1.0;
+      }
+      qTrial[gIdx] = nextVal;
+    }
+
+    const nextCost = computeCost(qTrial);
+    if (nextCost < currentCost || nextCost < 1e-10) {
+      for (let j = 0; j < bn; j++) {
+        const gIdx = vars[j];
+        q[gIdx] = qTrial[gIdx];
+      }
+      currentCost = nextCost;
+      maxResidual = computeHardMax(q);
+      lambda = Math.max(1e-7, lambda * 0.35);
+      consecutiveRejects = 0;
+      if (stepNorm < 1e-6 && maxResidual < tol) break;
+    } else {
+      // Restore trial entries for this block
+      for (let j = 0; j < bn; j++) {
+        const gIdx = vars[j];
+        qTrial[gIdx] = q[gIdx];
+      }
+      lambda = Math.min(1e5, lambda * 5);
+      consecutiveRejects++;
+    }
+  }
+
+  return { iterations, maxResidual, usedSvd };
+}
+
+/**
+ * Solve the constraint system via:
+ * 1. Topological formula evaluation (named parameters -> dimensional constraints)
+ * 2. Symbolic expression compilation + exact reverse-mode analytic Jacobian
+ * 3. Connected-component block decomposition (solving independent islands separately)
+ * 4. Householder QR + Jacobi-SVD damped Levenberg-Marquardt per block
+ *
  * Optional `softPulls` allows interactive SolidWorks-like dragging while satisfying all hard constraints!
  */
 export function solveDocument(
@@ -658,131 +935,102 @@ export function solveDocument(
   const tol = options?.tolerance ?? 1e-5;
   const softPulls = options?.softPulls ?? [];
 
-  const pm = buildParamMap(doc);
-  const hardEqs = compileAllEquations(doc, pm);
+  // Resolve named parameters & formula-driven dimensions before compiling equations
+  const formulaReport =
+    doc.parameters || Object.values(doc.constraints).some((c) => Boolean(c.formula))
+      ? evaluateDocumentFormulas(doc)
+      : null;
+  const activeDoc = formulaReport ? formulaReport.doc : doc;
+
+  const pm = buildParamMap(activeDoc);
+  const hardEqs = compileAllEquations(activeDoc, pm);
   const allEqs: EquationSpec[] = [...hardEqs];
 
   // Add soft drag targets with low weight so hard constraints strictly dominate
   for (const sp of softPulls) {
     if (pm.pointX[sp.pointId] !== undefined) {
       const w = sp.weight ?? 0.04;
-      allEqs.push({
-        constraintId: null,
-        weight: w,
-        evalResidual: (q) => q[pm.pointX[sp.pointId]] - sp.x,
-      });
-      allEqs.push({
-        constraintId: null,
-        weight: w,
-        evalResidual: (q) => q[pm.pointY[sp.pointId]] - sp.y,
-      });
+      {
+        const b = new SymBuilder();
+        allEqs.push({
+          constraintId: null,
+          weight: w,
+          isHard: false,
+          sym: b.build(b.addConst(b.var(pm.pointX[sp.pointId]), -sp.x)),
+        });
+      }
+      {
+        const b = new SymBuilder();
+        allEqs.push({
+          constraintId: null,
+          weight: w,
+          isHard: false,
+          sym: b.build(b.addConst(b.var(pm.pointY[sp.pointId]), -sp.y)),
+        });
+      }
     }
   }
 
   const n = pm.count;
-  let q = [...pm.q0];
+  const q = [...pm.q0];
   let iterations = 0;
   let maxResidual = 0;
-  let lambda = 1e-4;
+  let usedSvdAny = false;
 
-  if (n > 0 && allEqs.length > 0) {
-    const computeHardMax = (vec: number[]) => {
-      let mx = 0;
-      for (const eq of hardEqs) {
-        const v = Math.abs(eq.evalResidual(vec));
-        if (v > mx) mx = v;
+  const radiusVarSet = new Set<number>(Object.values(pm.entityR));
+  const solveBlocks = n > 0 && allEqs.length > 0 ? decomposeIntoBlocks(allEqs, n) : [];
+
+  for (const block of solveBlocks) {
+    const res = solveConnectedBlock(
+      block,
+      q,
+      radiusVarSet,
+      maxIterations,
+      tol,
+      softPulls.length > 0
+    );
+    if (res.iterations > iterations) iterations = res.iterations;
+    if (res.maxResidual > maxResidual) maxResidual = res.maxResidual;
+    if (res.usedSvd) usedSvdAny = true;
+  }
+
+  // Analyze final analytic Jacobian rank of HARD equations block-by-block for exact DOF!
+  const hardBlocks = n > 0 && hardEqs.length > 0 ? decomposeIntoBlocks(hardEqs, n) : [];
+  const globalBasis: number[][] = [];
+  let rank = 0;
+  let hasRedundant = false;
+
+  for (const hBlock of hardBlocks) {
+    const { J: JLocal } = computeAnalyticJacobian(
+      hBlock.eqs,
+      q,
+      hBlock.vars.length,
+      hBlock.varToCol
+    );
+    const localRowSpace = computeRowSpaceBasis(JLocal, 1e-4);
+    rank += localRowSpace.rank;
+    if (localRowSpace.dependentRows.length > 0) {
+      hasRedundant = true;
+    }
+    // Embed block-local orthonormal basis vectors into global n-space (mutually orthogonal across blocks)
+    for (const localVec of localRowSpace.basis) {
+      const fullVec = new Array<number>(n).fill(0);
+      for (let col = 0; col < hBlock.vars.length; col++) {
+        fullVec[hBlock.vars[col]] = localVec[col];
       }
-      return mx;
-    };
-
-    const computeCost = (vec: number[]) => {
-      let s = 0;
-      for (const eq of allEqs) {
-        const r = eq.evalResidual(vec) * eq.weight;
-        s += r * r;
-      }
-      return 0.5 * s;
-    };
-
-    let currentCost = computeCost(q);
-    maxResidual = computeHardMax(q);
-
-    for (let iter = 0; iter < maxIterations; iter++) {
-      iterations = iter + 1;
-      if (maxResidual < tol && softPulls.length === 0) break;
-
-      const r = evaluateResiduals(allEqs, q);
-      const J = computeJacobian(allEqs, q);
-      const m = allEqs.length;
-
-      // Normal equations: (J^T J + lambda I) dq = -J^T r
-      const JTJ: number[][] = Array.from({ length: n }, () => new Array<number>(n).fill(0));
-      const JTr: number[] = new Array<number>(n).fill(0);
-
-      for (let i = 0; i < m; i++) {
-        const Ji = J[i];
-        const ri = r[i];
-        for (let a = 0; a < n; a++) {
-          const Jia = Ji[a];
-          if (Jia === 0) continue;
-          JTr[a] -= Jia * ri;
-          for (let b = a; b < n; b++) {
-            JTJ[a][b] += Jia * Ji[b];
-          }
-        }
-      }
-      for (let a = 0; a < n; a++) {
-        for (let b = 0; b < a; b++) {
-          JTJ[a][b] = JTJ[b][a];
-        }
-        JTJ[a][a] += lambda;
-      }
-
-      const dq = solveLinearSystem(JTJ, JTr);
-      if (!dq) {
-        lambda = Math.min(1e4, lambda * 10);
-        continue;
-      }
-
-      // Clamp single step to avoid wild jumps on large dimension edits
-      let stepNorm = 0;
-      for (let i = 0; i < n; i++) stepNorm += dq[i] * dq[i];
-      stepNorm = Math.sqrt(stepNorm);
-      const scale = stepNorm > 250 ? 250 / stepNorm : 1;
-
-      const qNext = q.map((v, i) => v + dq[i] * scale);
-      // Enforce positive radii
-      for (const idx of Object.values(pm.entityR)) {
-        if (qNext[idx] < 1.0) qNext[idx] = 1.0;
-      }
-
-      const nextCost = computeCost(qNext);
-      if (nextCost < currentCost || nextCost < 1e-10) {
-        q = qNext;
-        currentCost = nextCost;
-        maxResidual = computeHardMax(q);
-        lambda = Math.max(1e-7, lambda * 0.35);
-        if (stepNorm < 1e-6 && maxResidual < tol) break;
-      } else {
-        lambda = Math.min(1e5, lambda * 5);
-      }
+      globalBasis.push(fullVec);
     }
   }
 
-  // Analyze final Jacobian rank of HARD equations only for DOF & per-entity constraint status
-  const JHard = hardEqs.length > 0 && n > 0 ? computeJacobian(hardEqs, q) : [];
-  const rowSpace = computeRowSpaceBasis(JHard, 1e-4);
-  const rank = rowSpace.rank;
   const dof = Math.max(0, n - rank);
 
   // Determine per-parameter constrained status:
   // Parameter j is fully constrained iff unit vector e_j lies in the row space of JHard!
   const paramConstrained = new Array<boolean>(n).fill(false);
-  if (n > 0 && rowSpace.basis.length > 0) {
+  if (n > 0 && globalBasis.length > 0) {
     for (let j = 0; j < n; j++) {
-      // || proj_rowSpace(e_j) ||^2 = sum_k (basis[k][j])^2
       let projSq = 0;
-      for (const b of rowSpace.basis) {
+      for (const b of globalBasis) {
         projSq += b[j] * b[j];
       }
       if (1 - projSq < 1e-3) {
@@ -794,14 +1042,14 @@ export function solveDocument(
   // Build updated immutable points & compute exact per-point DOF (0, 1, or 2)
   const nextPoints: Record<PointId, CadPoint> = {};
   const pointDof: Record<PointId, number> = {};
-  for (const [pid, pt] of Object.entries(doc.points)) {
+  for (const [pid, pt] of Object.entries(activeDoc.points)) {
     if (pm.pointX[pid] !== undefined) {
       nextPoints[pid] = {
         ...pt,
         x: Number.isFinite(q[pm.pointX[pid]]) ? q[pm.pointX[pid]] : pt.x,
         y: Number.isFinite(q[pm.pointY[pid]]) ? q[pm.pointY[pid]] : pt.y,
       };
-      pointDof[pid] = computeSubsetDof(rowSpace.basis, [pm.pointX[pid], pm.pointY[pid]]);
+      pointDof[pid] = computeSubsetDof(globalBasis, [pm.pointX[pid], pm.pointY[pid]]);
     } else {
       nextPoints[pid] = { ...pt };
       pointDof[pid] = pt.fixed ? 0 : 2;
@@ -812,7 +1060,7 @@ export function solveDocument(
   const entityStatus: Record<EntityId, 'FULLY' | 'UNDER'> = {};
   const entityDof: Record<EntityId, EntityDofInfo> = {};
 
-  for (const [eid, ent] of Object.entries(doc.entities)) {
+  for (const [eid, ent] of Object.entries(activeDoc.entities)) {
     let paramIndices: number[];
     let maxDof: number;
     if (ent.type === 'LINE') {
@@ -842,7 +1090,7 @@ export function solveDocument(
     const fullyByParams = paramIndices.every((idx) => paramConstrained[idx]);
     const remaining = fullyByParams
       ? 0
-      : Math.min(maxDof, computeSubsetDof(rowSpace.basis, paramIndices));
+      : Math.min(maxDof, computeSubsetDof(globalBasis, paramIndices));
     const ratio = maxDof > 0 ? remaining / maxDof : 0;
 
     entityStatus[eid] = remaining === 0 ? 'FULLY' : 'UNDER';
@@ -855,7 +1103,6 @@ export function solveDocument(
   }
 
   const converged = maxResidual < 1e-2;
-  const hasRedundant = rowSpace.dependentRows.length > 0;
   let status: SolveResult['status'] = 'UNDER_CONSTRAINED';
   if (!converged || hasRedundant) {
     status = 'OVER_CONSTRAINED';
@@ -871,6 +1118,8 @@ export function solveDocument(
     constraintRows: hardEqs.length,
     jacobianRank: rank,
     dof,
+    blockCount: Math.max(hardBlocks.length, solveBlocks.length),
+    solverMethod: usedSvdAny ? 'BLOCK_SVD_LM' : 'BLOCK_QR_LM',
     status,
     entityStatus,
     entityDof,
@@ -893,7 +1142,8 @@ export function describeConstraintShort(c: CadConstraint): string {
   const targets = c.entities.length > 0 ? c.entities.join('-') : c.points?.join('-') ?? '';
   if (meta.isDimensional && c.value !== undefined) {
     const unit = c.type === 'ANGLE' ? '°' : 'mm';
-    return `${meta.label}(${targets}=${c.value.toFixed(1)}${unit})`;
+    const formulaSuffix = c.formula ? ` [=${c.formula}]` : '';
+    return `${meta.label}(${targets}=${c.value.toFixed(1)}${unit}${formulaSuffix})`;
   }
   return `${meta.label}(${targets})`;
 }
@@ -944,17 +1194,10 @@ function findDegeneratedEntities(
 /**
  * Over-Constraint & Redundancy Interception Gate (核心过约束拦截器)
  *
- * Evaluates a candidate constraint BEFORE adding it to the document:
+ * Uses the exact analytic Jacobian to evaluate a candidate constraint BEFORE adding it:
  * 1. Structural & duplicate check
- * 2. Jacobian row-space linear dependency check at the solved state:
- *    - If ANY equation of the candidate lies in the linear span of existing equations:
- *      - If candidate residual ≈ 0 => REDUNDANT over-constraint (e.g. L1⊥L2 + L1∥L3 => L2⊥L3)
- *      - If candidate residual > tol => CONTRADICTORY over-constraint (e.g. L1∥L2 & L1⊥L2)
- *    - Computes the exact minimal spanning subset of existing constraints that caused it!
- * 3. Nonlinear feasibility check:
- *    - Attempts to solve the combined system; if it cannot converge (< 0.05 mm residual),
- *      intercepts as CONTRADICTORY over-constraint!
- *    - Also checks post-solve Jacobian rank to catch nonlinearly induced redundancies!
+ * 2. Analytic Jacobian row-space linear dependency check at the solved state
+ * 3. Trial solve with candidate constraint added + non-degeneracy check + post-solve rank check
  */
 export function checkCandidateConstraint(
   doc: CadDocument,
@@ -1035,7 +1278,7 @@ export function checkCandidateConstraint(
     }
   }
 
-  // 3. Evaluate existing solved state and Jacobian row-space
+  // 3. Evaluate existing solved state and analytic Jacobian row-space
   const baseSolve = solveDocument(doc);
   const solvedDoc: CadDocument = {
     ...doc,
@@ -1047,15 +1290,16 @@ export function checkCandidateConstraint(
   const candEqsSolved = compileConstraintEquations(solvedDoc, pmSolved, candidateWithId);
 
   const qSolved = pmSolved.q0;
-  const JExisting = existingEqs.length > 0 ? computeJacobian(existingEqs, qSolved) : [];
+  const JExisting =
+    existingEqs.length > 0 ? computeAnalyticJacobian(existingEqs, qSolved).J : [];
   const existingBasis = computeRowSpaceBasis(JExisting, 1e-4);
-  const JCand = computeJacobian(candEqsSolved, qSolved);
+  const JCand = computeAnalyticJacobian(candEqsSolved, qSolved).J;
 
   // Check each candidate equation row for linear dependency on existing equations
   for (let i = 0; i < candEqsSolved.length; i++) {
     const orthoRem = orthogonalResidualNorm(JCand[i], existingBasis.basis);
     if (orthoRem < 1e-3) {
-      const resVal = Math.abs(candEqsSolved[i].evalResidual(qSolved));
+      const resVal = Math.abs(evalSymValue(candEqsSolved[i].sym, qSolved));
       const spanningRows = findMinimalSpanningSubset(JExisting, JCand[i], 1e-3);
       const causeIds = Array.from(
         new Set(
@@ -1106,7 +1350,7 @@ export function checkCandidateConstraint(
     }
   }
 
-  // 4. Trial solve with candidate constraint added to detect nonlinear contradictions or rank drop at solution!
+  // 4. Trial solve with candidate constraint added
   const trialDoc: CadDocument = {
     ...solvedDoc,
     constraints: {
@@ -1117,7 +1361,6 @@ export function checkCandidateConstraint(
 
   const trialSolve = solveDocument(trialDoc, { maxIterations: 60, tolerance: 1e-4 });
   if (!trialSolve.converged || trialSolve.maxResidual > 0.08) {
-    // Identify constraints touching same entities as likely conflict sources
     const relatedIds = Object.values(doc.constraints)
       .filter((c) => c.entities.some((e) => involvedEntities.includes(e)))
       .map((c) => c.id);
@@ -1136,7 +1379,7 @@ export function checkCandidateConstraint(
     };
   }
 
-  // 4b. Non-degeneracy check: reject constraints whose only "solution" collapses a line/arc to a point!
+  // 4b. Non-degeneracy check
   const degeneratedIds = findDegeneratedEntities(solvedDoc, trialSolve.points, trialSolve.entities);
   if (degeneratedIds.length > 0) {
     const conflictEntitySet = new Set<EntityId>([...involvedEntities, ...degeneratedIds]);
@@ -1158,7 +1401,7 @@ export function checkCandidateConstraint(
     };
   }
 
-  // Check rank at the newly solved configuration (catches nonlinearly redundant constraints that became collinear/parallel after solving!)
+  // 5. Post-solve analytic Jacobian rank check
   const solvedTrialDoc: CadDocument = {
     ...solvedDoc,
     points: trialSolve.points,
@@ -1167,9 +1410,10 @@ export function checkCandidateConstraint(
   const pmPost = buildParamMap(solvedTrialDoc);
   const postExistingEqs = compileAllEquations(solvedTrialDoc, pmPost);
   const postCandEqs = compileConstraintEquations(solvedTrialDoc, pmPost, candidateWithId);
-  const JPostExisting = postExistingEqs.length > 0 ? computeJacobian(postExistingEqs, pmPost.q0) : [];
+  const JPostExisting =
+    postExistingEqs.length > 0 ? computeAnalyticJacobian(postExistingEqs, pmPost.q0).J : [];
   const postBasis = computeRowSpaceBasis(JPostExisting, 1e-4);
-  const JPostCand = computeJacobian(postCandEqs, pmPost.q0);
+  const JPostCand = computeAnalyticJacobian(postCandEqs, pmPost.q0).J;
 
   for (let i = 0; i < postCandEqs.length; i++) {
     const orthoRem = orthogonalResidualNorm(JPostCand[i], postBasis.basis);
@@ -1207,14 +1451,13 @@ export function checkCandidateConstraint(
 }
 
 /**
- * Helper: Safely attempt to update a dimensional constraint's value.
- * If the new value creates a geometric contradiction (e.g., triangle inequality violation),
- * intercepts and returns an OverConstraintCheck failure instead of corrupting the sketch.
+ * Helper: Safely attempt to update a dimensional constraint's numeric value (clears any bound formula).
  */
 export function validateDimensionValueChange(
   doc: CadDocument,
   constraintId: ConstraintId,
-  newValue: number
+  newValue: number,
+  formula?: string
 ): { ok: boolean; solvedDoc?: CadDocument; error?: string } {
   const existing = doc.constraints[constraintId];
   if (!existing) return { ok: false, error: '未找到该尺寸约束。' };
@@ -1248,16 +1491,23 @@ export function validateDimensionValueChange(
   const nextAngleReflex =
     existing.type === 'ANGLE' ? newValue > 180 : existing.angleReflex;
 
+  const updatedConstraint: CadConstraint = {
+    ...existing,
+    value: newValue,
+    ...(frozenAngleOrient ? { angleOrient: frozenAngleOrient } : {}),
+    ...(existing.type === 'ANGLE' ? { angleReflex: nextAngleReflex } : {}),
+  };
+  if (formula && formula.trim()) {
+    updatedConstraint.formula = formula.trim().replace(/^=\s*/, '');
+  } else {
+    delete updatedConstraint.formula;
+  }
+
   const nextDoc: CadDocument = {
     ...doc,
     constraints: {
       ...doc.constraints,
-      [constraintId]: {
-        ...existing,
-        value: newValue,
-        ...(frozenAngleOrient ? { angleOrient: frozenAngleOrient } : {}),
-        ...(existing.type === 'ANGLE' ? { angleReflex: nextAngleReflex } : {}),
-      },
+      [constraintId]: updatedConstraint,
     },
   };
 
@@ -1266,7 +1516,7 @@ export function validateDimensionValueChange(
     const unit = existing.type === 'ANGLE' ? '°' : 'mm';
     return {
       ok: false,
-      error: `尺寸 ${newValue}${unit} 无法在当前几何约束下求解（残差 ${res.maxResidual.toFixed(2)}），请检查相邻约束。`,
+      error: `尺寸 ${newValue.toFixed(2)}${unit} 无法在当前几何约束下求解（残差 ${res.maxResidual.toFixed(2)}），请检查相邻约束。`,
     };
   }
 
@@ -1275,7 +1525,7 @@ export function validateDimensionValueChange(
     const unit = existing.type === 'ANGLE' ? '°' : 'mm';
     return {
       ok: false,
-      error: `尺寸 ${newValue}${unit} 会导致图元 [${degeneratedIds.join('、')}] 退化为零长度点，已拒绝修改。`,
+      error: `尺寸 ${newValue.toFixed(2)}${unit} 会导致图元 [${degeneratedIds.join('、')}] 退化为零长度点，已拒绝修改。`,
     };
   }
 
@@ -1286,5 +1536,121 @@ export function validateDimensionValueChange(
       points: res.points,
       entities: res.entities,
     },
+  };
+}
+
+/**
+ * Validate and apply a user-entered string (plain number OR formula like "W / 2", "=W*0.5+10")
+ * to a dimensional constraint.
+ */
+export function validateDimensionExpressionChange(
+  doc: CadDocument,
+  constraintId: ConstraintId,
+  rawInput: string
+): { ok: boolean; solvedDoc?: CadDocument; resolvedValue?: number; formula?: string; error?: string } {
+  const trimmed = rawInput.trim();
+  if (!trimmed) {
+    return { ok: false, error: '请输入有效数值或公式表达式。' };
+  }
+
+  const envReport = evaluateDocumentFormulas(doc);
+  if (!isFormulaInput(trimmed)) {
+    const num = parseFloat(trimmed);
+    const res = validateDimensionValueChange(doc, constraintId, num);
+    return res.ok ? { ok: true, solvedDoc: res.solvedDoc, resolvedValue: num } : res;
+  }
+
+  const cleanFormula = trimmed.replace(/^=\s*/, '');
+  const evalRes = evaluateFormula(cleanFormula, envReport.env);
+  if (!evalRes.ok) {
+    return { ok: false, error: `公式求值失败：${evalRes.error}` };
+  }
+
+  const res = validateDimensionValueChange(doc, constraintId, evalRes.value, cleanFormula);
+  if (!res.ok) return res;
+  return {
+    ok: true,
+    solvedDoc: res.solvedDoc,
+    resolvedValue: evalRes.value,
+    formula: cleanFormula,
+  };
+}
+
+/**
+ * Safely upsert a named parameter (e.g. W = 120 or H = W * 0.5) and re-solve all formula-driven
+ * constraints atomically. Rejects syntax errors, dependency cycles, or unsolvable geometry.
+ */
+export function validateParameterUpdate(
+  doc: CadDocument,
+  rawName: string,
+  rawExpression: string,
+  description?: string
+): {
+  ok: boolean;
+  solvedDoc?: CadDocument;
+  evaluatedValue?: number;
+  updatedConstraintCount?: number;
+  error?: string;
+} {
+  const name = rawName.trim();
+  const expression = rawExpression.trim().replace(/^=\s*/, '');
+  if (!isValidParameterName(name)) {
+    return {
+      ok: false,
+      error: `变量名 "${name}" 无效（请使用字母/下划线开头，且不可与 PI、sqrt 等内置名冲突）。`,
+    };
+  }
+  if (!expression) {
+    return { ok: false, error: '变量表达式不能为空。' };
+  }
+
+  const prevParam = doc.parameters?.[name];
+  const candidateDoc: CadDocument = {
+    ...doc,
+    parameters: {
+      ...(doc.parameters ?? {}),
+      [name]: {
+        name,
+        expression,
+        value: prevParam?.value ?? 0,
+        description: description ?? prevParam?.description,
+      },
+    },
+  };
+
+  const report = evaluateDocumentFormulas(candidateDoc);
+  if (!report.ok) {
+    const firstErr = Object.entries(report.errors)[0];
+    return {
+      ok: false,
+      error: firstErr ? `${firstErr[0]}: ${firstErr[1]}` : '参数公式求值失败。',
+    };
+  }
+
+  const res = solveDocument(report.doc, { maxIterations: 80, tolerance: 1e-4 });
+  if (!res.converged || res.maxResidual > 0.15) {
+    return {
+      ok: false,
+      error: `更新参数 ${name} = ${expression} 后草图约束无法收敛（残差 ${res.maxResidual.toFixed(2)}mm），已回滚。`,
+    };
+  }
+
+  const degeneratedIds = findDegeneratedEntities(doc, res.points, res.entities);
+  if (degeneratedIds.length > 0) {
+    return {
+      ok: false,
+      error: `更新参数 ${name} 会导致图元 [${degeneratedIds.join('、')}] 退化为零长度点，已回滚。`,
+    };
+  }
+
+  return {
+    ok: true,
+    solvedDoc: {
+      ...report.doc,
+      points: res.points,
+      entities: res.entities,
+    },
+    evaluatedValue: report.env[name],
+    updatedConstraintCount: report.updatedConstraintIds.length,
   };
 }

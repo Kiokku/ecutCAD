@@ -51,9 +51,14 @@ import {
 } from './operations';
 import { computeEntitiesInMarquee, mergeBoxSelection } from './selection';
 import {
+  buildParamMap,
   checkCandidateConstraint,
+  compileAllEquations,
+  computeAnalyticJacobian,
   solveDocument,
+  validateDimensionExpressionChange,
   validateDimensionValueChange,
+  validateParameterUpdate,
 } from './solver';
 import { runAutoConstrain } from './autoConstrain';
 import {
@@ -65,6 +70,27 @@ import {
   parseDXFContent,
   parseSVGContent,
 } from './importer';
+import {
+  evaluateDocumentFormulas,
+  evaluateFormula,
+  extractFormulaVariables,
+  parseFormula,
+} from './expressions';
+import {
+  applyExtendAtPoint,
+  applyOffsetEntity,
+  applyTrimAtPoint,
+} from './sketchEditOps';
+import { exportDocumentToStandardDXF } from './dxfExport';
+import { getCommandSuggestions, parseCadCommand } from './commandParser';
+import {
+  findFlyoutSlotForTool,
+  resolveSlotDisplayTool,
+  toggleToolRailMode,
+  TOOL_FLYOUT_SLOTS,
+  TOOL_PALETTE_SECTIONS,
+  updateLastUsedSlotMap,
+} from './toolRailLayout';
 import { ArcEntity, CircleEntity, LineEntity } from './types';
 
 test('Over-constraint interception: L1⊥L2 and L1∥L3 intercepts redundant L2⊥L3', () => {
@@ -254,7 +280,10 @@ test('Tool and geometric constraint shortcuts are 100% disjoint with zero duplic
     .filter((k): k is string => Boolean(k))
     .map((k) => k.toUpperCase());
 
-  assert.equal(toolKeys.length, 13, 'Expected 13 left-rail tool shortcuts');
+  assert.equal(toolKeys.length, 16, 'Expected 16 left-rail tool shortcuts');
+  assert.equal(TOOL_SHORTCUTS.TRIM, '1');
+  assert.equal(TOOL_SHORTCUTS.EXTEND, '2');
+  assert.equal(TOOL_SHORTCUTS.OFFSET, '3');
   assert.equal(TOOL_SHORTCUTS.ARRAY, 'Z', 'Matrix Array tool must use unused shortcut Z');
   assert.equal(constraintKeys.length, 11, 'Expected 11 top-ribbon geometric constraint shortcuts');
   assert.equal(new Set(toolKeys).size, toolKeys.length, 'Tool shortcuts must have zero duplicates');
@@ -2357,8 +2386,8 @@ import {
 } from './toolGuideData';
 
 test('Left ToolRail guide dataset covers every ToolMode and bottom edit action with exact shortcuts and wrap-around navigation', () => {
-  // 1. All 13 interactive ToolModes + 3 bottom edit controls = 16 total entries
-  assert.equal(LEFT_RAIL_TOOL_GUIDES.length, 16);
+  // 1. All 16 interactive ToolModes + 3 bottom edit controls = 19 total entries
+  assert.equal(LEFT_RAIL_TOOL_GUIDES.length, 19);
   const allToolModes = Object.keys(TOOL_SHORTCUTS) as ToolMode[];
   for (const mode of allToolModes) {
     const entry = getToolGuideById(mode);
@@ -2788,3 +2817,393 @@ test('Geometric constraint filter switch supports multi-type H/V presets, single
   }
   assert.deepEqual(getDefaultGeometricFilterTypesForDoc(fillet.doc), ['TANGENT']);
 });
+
+test('Test 39: Symbolic reverse-mode analytic Jacobian matches finite differences & connected-component block QR/SVD solver decomposes islands', () => {
+  // 1. Exactness of reverse-mode AD Jacobian against central finite differences on Parametric L-Bracket
+  const bracket = buildParametricBracket();
+  const pm = buildParamMap(bracket);
+  const eqs = compileAllEquations(bracket, pm);
+  // Slightly perturb q0 to test non-zero residual & general point derivatives
+  const q0 = pm.q0.map((v, i) => v + (i % 3 === 0 ? 0.37 : -0.21));
+  const { r: rAnalytic, J: jAnalytic } = computeAnalyticJacobian(eqs, q0);
+  assert.equal(rAnalytic.length, eqs.length);
+  assert.equal(jAnalytic.length, eqs.length);
+
+  const eps = 1e-6;
+  let maxDiff = 0;
+  for (let col = 0; col < q0.length; col++) {
+    const qPlus = q0.slice();
+    const qMinus = q0.slice();
+    qPlus[col] += eps;
+    qMinus[col] -= eps;
+    const rPlus = computeAnalyticJacobian(eqs, qPlus).r;
+    const rMinus = computeAnalyticJacobian(eqs, qMinus).r;
+    for (let row = 0; row < eqs.length; row++) {
+      const fd = (rPlus[row] - rMinus[row]) / (2 * eps);
+      const diff = Math.abs(jAnalytic[row][col] - fd);
+      if (diff > maxDiff) maxDiff = diff;
+    }
+  }
+  assert.ok(maxDiff < 1e-4, `Analytic Jacobian max error vs central FD should be < 1e-4, got ${maxDiff}`);
+
+  // 2. Two disconnected constrained rectangles must decompose into >= 2 independent connected blocks
+  const multiDoc = createEmptyDocument('two-islands');
+  const rectA = addParametricRectangle(multiDoc, 0, 0, 80, 40);
+  const rectB = addParametricRectangle(rectA.doc, 200, 100, 60, 50);
+  const solvedMulti = solveDocument(rectB.doc);
+  assert.equal(solvedMulti.converged, true);
+  assert.ok(solvedMulti.maxResidual < 1e-5);
+  assert.ok(
+    (solvedMulti.blockCount ?? 0) >= 2,
+    `Expected >= 2 independent constraint blocks, got ${solvedMulti.blockCount}`
+  );
+  assert.ok(
+    solvedMulti.solverMethod === 'BLOCK_QR_LM' || solvedMulti.solverMethod === 'BLOCK_SVD_LM',
+    `Expected BLOCK_QR_LM or BLOCK_SVD_LM, got ${solvedMulti.solverMethod}`
+  );
+
+  // 3. Ill-conditioned near-tangent circle + line constraint converges cleanly via QR/SVD without blow-up
+  const tanDoc = createEmptyDocument('near-tangent-svd');
+  const lp1 = addPoint(tanDoc, 0, 0, true);
+  const lp2 = addPoint(tanDoc, 120, 0, true);
+  const line = addLine(tanDoc, lp1, lp2);
+  addConstraintRecord(tanDoc, 'FIXED', [], { points: [lp1], fixedPos: { x: 0, y: 0 } });
+  addConstraintRecord(tanDoc, 'FIXED', [], { points: [lp2], fixedPos: { x: 120, y: 0 } });
+  const cc = addPoint(tanDoc, 60, 20.002);
+  const circ = addCircle(tanDoc, cc, 20);
+  addConstraintRecord(tanDoc, 'RADIUS', [circ.id], { value: 20 });
+  addConstraintRecord(tanDoc, 'TANGENT', [line.id, circ.id]);
+  const tanSolved = solveDocument(tanDoc);
+  assert.equal(tanSolved.converged, true);
+  assert.ok(tanSolved.maxResidual < 1e-4);
+  assert.ok(Math.abs(tanSolved.points[cc].y - 20) < 1e-3);
+});
+
+test('Test 40: Dimension variables, formula AST evaluation, cycle detection, cascading parametric updates, and .ecut.json round-trip', () => {
+  // 1. AST parser & math functions
+  const ast = parseFormula('sqrt(W^2 + H^2) / 2 + min(10, 20)');
+  assert.deepEqual(extractFormulaVariables(ast).sort(), ['H', 'W']);
+  const evalOk = evaluateFormula('sqrt(W^2 + H^2) / 2 + min(10, 20)', { W: 60, H: 80 });
+  assert.equal(evalOk.ok, true);
+  if (evalOk.ok) {
+    assert.ok(Math.abs(evalOk.value - 60) < 1e-9);
+  }
+
+  // 2. Build a constrained rectangle driven by W=120, H=W*0.5
+  const base = createEmptyDocument('formula-rect');
+  const rect = addParametricRectangle(base, 0, 0, 100, 60);
+  const doc = rect.doc;
+  const bottomLineId = rect.entityIds[0];
+  const rightLineId = rect.entityIds[1];
+  const bottomLine = doc.entities[bottomLineId] as LineEntity;
+  addConstraintRecord(doc, 'FIXED', [], {
+    points: [bottomLine.p1],
+    fixedPos: { x: doc.points[bottomLine.p1].x, y: doc.points[bottomLine.p1].y },
+  });
+  const wDim = addConstraintRecord(doc, 'DISTANCE', [bottomLineId], { value: 100 });
+  const hDim = addConstraintRecord(doc, 'DISTANCE', [rightLineId], { value: 60 });
+
+  // Add W=120 and H=W*0.5
+  const pW = validateParameterUpdate(doc, 'W', '120');
+  assert.equal(pW.ok, true, pW.error);
+  const pH = validateParameterUpdate(pW.solvedDoc!, 'H', 'W * 0.5');
+  assert.equal(pH.ok, true, pH.error);
+  assert.equal(pH.evaluatedValue, 60);
+
+  // Bind width dimension to "=W" and height dimension to "H"
+  const bindW = validateDimensionExpressionChange(pH.solvedDoc!, wDim.id, '=W');
+  assert.equal(bindW.ok, true, bindW.error);
+  assert.equal(bindW.formula, 'W');
+  assert.equal(bindW.resolvedValue, 120);
+
+  const bindH = validateDimensionExpressionChange(bindW.solvedDoc!, hDim.id, 'H');
+  assert.equal(bindH.ok, true, bindH.error);
+  assert.equal(bindH.formula, 'H');
+  assert.equal(bindH.resolvedValue, 60);
+
+  // Cascade update: change W=120 -> W=180 => H auto-evaluates to 90, rectangle resizes to 180 x 90!
+  const updatedW = validateParameterUpdate(bindH.solvedDoc!, 'W', '180');
+  assert.equal(updatedW.ok, true, updatedW.error);
+  const dAfter = updatedW.solvedDoc!;
+  assert.equal(dAfter.parameters?.W.value, 180);
+  assert.equal(dAfter.parameters?.H.value, 90);
+  assert.equal(dAfter.constraints[wDim.id].value, 180);
+  assert.equal(dAfter.constraints[hDim.id].value, 90);
+  const lenBottom = dist(dAfter.points[bottomLine.p1], dAfter.points[bottomLine.p2]);
+  const rightLine = dAfter.entities[rightLineId] as LineEntity;
+  const lenRight = dist(dAfter.points[rightLine.p1], dAfter.points[rightLine.p2]);
+  assert.ok(Math.abs(lenBottom - 180) < 1e-3, `Expected width 180, got ${lenBottom}`);
+  assert.ok(Math.abs(lenRight - 90) < 1e-3, `Expected height 90, got ${lenRight}`);
+
+  // 3. Cycle detection rejects circular parameter definitions (W = H + 10 while H = W * 0.5)
+  const cyclic = validateParameterUpdate(dAfter, 'W', 'H + 10');
+  assert.equal(cyclic.ok, false, 'Circular parameter reference must be rejected');
+  assert.ok(cyclic.error && cyclic.error.includes('循环'), `Expected cycle error, got: ${cyclic.error}`);
+
+  // 4. Direct evaluateDocumentFormulas catches self-cycle as well
+  const cycleCheckDoc = {
+    ...dAfter,
+    parameters: {
+      A: { name: 'A', expression: 'B + 1', value: 0 },
+      B: { name: 'B', expression: 'A + 1', value: 0 },
+    },
+  };
+  const evalReport = evaluateDocumentFormulas(cycleCheckDoc);
+  assert.equal(evalReport.ok, false);
+
+  // 5. .ecut.json persistence preserves parameters & constraint formulas
+  const saved = serializeProjectFile(dAfter);
+  const reloaded = parseProjectFile(saved);
+  assert.equal(reloaded.ok, true);
+  if (reloaded.ok) {
+    assert.equal(reloaded.doc.parameters?.W?.value, 180);
+    assert.equal(reloaded.doc.parameters?.H?.expression, 'W * 0.5');
+    assert.equal(reloaded.doc.constraints[wDim.id]?.formula, 'W');
+    assert.equal(reloaded.doc.constraints[hDim.id]?.formula, 'H');
+  }
+});
+
+test('Test 41: Sketch editing tools TRIM (line end, middle split, circle->arc), EXTEND, and OFFSET (line, circle, closed contour)', () => {
+  // 1. TRIM line end: horizontal line (0,0)->(100,0) crossed by vertical line at x=60; click near x=85 trims right tail
+  const trimEndDoc = createEmptyDocument('trim-end');
+  const h1 = addLine(trimEndDoc, addPoint(trimEndDoc, 0, 0), addPoint(trimEndDoc, 100, 0));
+  addLine(trimEndDoc, addPoint(trimEndDoc, 60, -40), addPoint(trimEndDoc, 60, 40));
+  const resEnd = applyTrimAtPoint(trimEndDoc, { x: 85, y: 0 }, 8);
+  assert.equal(resEnd.ok, true, resEnd.message);
+  const trimmedH1 = resEnd.doc.entities[h1.id] as LineEntity;
+  assert.ok(trimmedH1, 'Shortened line preserves its entity ID');
+  const trimmedLen = dist(resEnd.doc.points[trimmedH1.p1], resEnd.doc.points[trimmedH1.p2]);
+  assert.ok(Math.abs(trimmedLen - 60) < 1e-3, `Expected trimmed length 60, got ${trimmedLen}`);
+
+  // 2. TRIM line middle split: horizontal line (0,0)->(120,0) crossed at x=30 and x=90; click at x=60 splits into 2 lines
+  const trimSplitDoc = createEmptyDocument('trim-split');
+  addLine(trimSplitDoc, addPoint(trimSplitDoc, 0, 0), addPoint(trimSplitDoc, 120, 0));
+  addLine(trimSplitDoc, addPoint(trimSplitDoc, 30, -30), addPoint(trimSplitDoc, 30, 30));
+  addLine(trimSplitDoc, addPoint(trimSplitDoc, 90, -30), addPoint(trimSplitDoc, 90, 30));
+  const resSplit = applyTrimAtPoint(trimSplitDoc, { x: 60, y: 0 }, 8);
+  assert.equal(resSplit.ok, true, resSplit.message);
+  assert.equal(resSplit.createdEntityIds.length, 2, 'Middle trim should produce 2 remaining segments');
+
+  // 3. TRIM circle between 2 intersecting lines converts CIRCLE -> ARC
+  const trimCircDoc = createEmptyDocument('trim-circle');
+  const circ = addCircle(trimCircDoc, addPoint(trimCircDoc, 0, 0), 30);
+  addLine(trimCircDoc, addPoint(trimCircDoc, -50, 0), addPoint(trimCircDoc, 50, 0));
+  const resCirc = applyTrimAtPoint(trimCircDoc, { x: 0, y: 30 }, 8);
+  assert.equal(resCirc.ok, true, resCirc.message);
+  assert.equal(resCirc.doc.entities[circ.id], undefined, 'Original circle should be replaced');
+  const newArc = resCirc.doc.entities[resCirc.createdEntityIds[0]];
+  assert.equal(newArc?.type, 'ARC', 'Trimmed circle becomes an ARC');
+
+  // 4. EXTEND short horizontal line (0,0)->(40,0) toward vertical boundary at x=100
+  const extDoc = createEmptyDocument('extend-line');
+  const shortLine = addLine(extDoc, addPoint(extDoc, 0, 0), addPoint(extDoc, 40, 0));
+  addLine(extDoc, addPoint(extDoc, 100, -50), addPoint(extDoc, 100, 50));
+  const resExt = applyExtendAtPoint(extDoc, { x: 35, y: 0 }, 8);
+  assert.equal(resExt.ok, true, resExt.message);
+  const extLine = resExt.doc.entities[shortLine.id] as LineEntity;
+  assert.ok(Math.abs(resExt.doc.points[extLine.p2].x - 100) < 1e-3, 'Extended endpoint should reach x=100');
+
+  // 5. OFFSET single line with parametric PARALLEL + DISTANCE constraints
+  const offDoc = createEmptyDocument('offset-ops');
+  const baseLine = addLine(offDoc, addPoint(offDoc, 0, 0), addPoint(offDoc, 80, 0));
+  const resOffLine = applyOffsetEntity(offDoc, baseLine.id, { x: 40, y: 25 }, 15, {
+    parametric: true,
+    offsetContour: false,
+  });
+  assert.equal(resOffLine.ok, true, resOffLine.message);
+  assert.equal(resOffLine.createdEntityIds.length, 1);
+  const offLine = resOffLine.doc.entities[resOffLine.createdEntityIds[0]] as LineEntity;
+  assert.ok(Math.abs(resOffLine.doc.points[offLine.p1].y - 15) < 1e-3);
+  const hasParallel = Object.values(resOffLine.doc.constraints).some((c) => c.type === 'PARALLEL');
+  const hasDist = Object.values(resOffLine.doc.constraints).some(
+    (c) => c.type === 'DISTANCE' && Math.abs((c.value ?? 0) - 15) < 1e-6
+  );
+  assert.equal(hasParallel, true);
+  assert.equal(hasDist, true);
+
+  // 6. OFFSET circle outward by +10mm -> R=20 becomes R=30 with CONCENTRIC constraint
+  const offCircDoc = createEmptyDocument('offset-circle');
+  const baseCircle = addCircle(offCircDoc, addPoint(offCircDoc, 0, 0), 20);
+  const resOffCirc = applyOffsetEntity(offCircDoc, baseCircle.id, { x: 35, y: 0 }, 10, {
+    parametric: true,
+  });
+  assert.equal(resOffCirc.ok, true, resOffCirc.message);
+  const newCirc = resOffCirc.doc.entities[resOffCirc.createdEntityIds[0]] as CircleEntity;
+  assert.ok(Math.abs(newCirc.radius - 30) < 1e-3);
+  assert.equal(
+    Object.values(resOffCirc.doc.constraints).some((c) => c.type === 'CONCENTRIC'),
+    true
+  );
+
+  // 7. OFFSET closed rectangle contour inward by 10mm (100x60 -> 80x40 closed mitered contour)
+  const rectOff = addParametricRectangle(createEmptyDocument('offset-contour'), 0, 0, 100, 60);
+  const resContour = applyOffsetEntity(rectOff.doc, rectOff.entityIds[0], { x: 50, y: 30 }, 10, {
+    parametric: false,
+    offsetContour: true,
+  });
+  assert.equal(resContour.ok, true, resContour.message);
+  assert.equal(resContour.createdEntityIds.length, 4, 'Closed rectangle contour offset must create 4 mitered edges');
+  const lengths = resContour.createdEntityIds
+    .map((id) => {
+      const l = resContour.doc.entities[id] as LineEntity;
+      return dist(resContour.doc.points[l.p1], resContour.doc.points[l.p2]);
+    })
+    .sort((a, b) => a - b);
+  assert.ok(Math.abs(lengths[0] - 40) < 1e-3 && Math.abs(lengths[3] - 80) < 1e-3);
+});
+
+test('Test 42: Standard ASCII DXF export emits HEADER/TABLES/LTYPE/LAYER/ENTITIES/TEXT, filters hidden layers, and round-trips cleanly', () => {
+  const bracket = buildParametricBracket();
+  // Customize layers: make CENTER hidden and AUX locked so we verify negative ACI color & 70=4 lock flag
+  if (bracket.layers?.['CENTER']) bracket.layers['CENTER'].visible = false;
+  if (bracket.layers?.['AUX']) bracket.layers['AUX'].locked = true;
+  // Add an entity on CENTER layer to verify visibleLayersOnly filtering
+  const hiddenLine = addLine(bracket, addPoint(bracket, -50, 0), addPoint(bracket, 50, 0));
+  bracket.entities[hiddenLine.id].layer = 'CENTER';
+
+  const fullRes = exportDocumentToStandardDXF(bracket, {
+    visibleLayersOnly: false,
+    includeDimensionText: true,
+  });
+  assert.ok(fullRes.dxf.includes('SECTION\n2\nHEADER'));
+  assert.ok(fullRes.dxf.includes('$ACADVER\n1\nAC1009'));
+  assert.ok(fullRes.dxf.includes('$INSUNITS\n70\n4'));
+  assert.ok(fullRes.dxf.includes('$EXTMIN'));
+  assert.ok(fullRes.dxf.includes('$EXTMAX'));
+  assert.ok(fullRes.dxf.includes('TABLE\n2\nLTYPE'));
+  assert.ok(fullRes.dxf.includes('DASHED'));
+  assert.ok(fullRes.dxf.includes('CENTER'));
+  assert.ok(fullRes.dxf.includes('TABLE\n2\nLAYER'));
+  assert.ok(fullRes.dxf.includes('70\n4\n62'), 'Locked layer AUX must emit flag 70=4');
+  assert.ok(/\n62\n-\d+/.test(fullRes.dxf), 'Hidden layer CENTER must emit negative ACI color');
+  assert.ok(fullRes.dxf.includes('SECTION\n2\nENTITIES'));
+  assert.ok(
+    /\n0\nTEXT\n5\n[0-9A-F]+\n8\nDIMENSIONS/.test(fullRes.dxf),
+    'Dimension TEXT entities must be written on DIMENSIONS layer'
+  );
+  assert.ok(fullRes.dxf.trim().endsWith('EOF'));
+  assert.ok(fullRes.annotationCount >= 4);
+
+  // visibleLayersOnly omits entities on hidden CENTER layer
+  const visOnlyRes = exportDocumentToStandardDXF(bracket, {
+    visibleLayersOnly: true,
+    includeDimensionText: false,
+  });
+  assert.equal(visOnlyRes.entityCount, fullRes.entityCount - 1);
+  assert.equal(visOnlyRes.annotationCount, 0);
+
+  // Round-trip: parseDXFContent cleanly parses standard ASCII DXF back into geometry
+  const parsed = parseDXFContent(visOnlyRes.dxf, 'roundtrip.dxf');
+  assert.ok(
+    Object.keys(parsed.entities).length === visOnlyRes.entityCount,
+    `Expected ${visOnlyRes.entityCount} parsed entities, got ${Object.keys(parsed.entities).length}`
+  );
+  // Wrapper exportDocumentToDXF delegates to standard exporter
+  assert.equal(exportDocumentToDXF(bracket), fullRes.dxf);
+});
+
+test('Test 43: Lightweight CAD command parser handles absolute/relative/polar coords, primitives, variables, formulas, and autocomplete', () => {
+  // 1. Absolute + relative line
+  const cmdLine = parseCadCommand('L 0,0 @100,20');
+  assert.equal(cmdLine.kind, 'DRAW_LINE');
+  if (cmdLine.kind === 'DRAW_LINE') {
+    assert.deepEqual(cmdLine.p1, { x: 0, y: 0 });
+    assert.deepEqual(cmdLine.p2, { x: 100, y: 20 });
+  }
+
+  // 2. Polar coordinate line: L 10,10 @100<60
+  const cmdPolar = parseCadCommand('L 10,10 @100<60');
+  assert.equal(cmdPolar.kind, 'DRAW_LINE');
+  if (cmdPolar.kind === 'DRAW_LINE') {
+    assert.ok(Math.abs(cmdPolar.p2.x - (10 + 50)) < 1e-6);
+    assert.ok(Math.abs(cmdPolar.p2.y - (10 + 100 * Math.sin(Math.PI / 3))) < 1e-6);
+  }
+
+  // 3. Rectangle by two corners
+  const cmdRect1 = parseCadCommand('R 0,0 120,60');
+  assert.equal(cmdRect1.kind, 'DRAW_RECT');
+  if (cmdRect1.kind === 'DRAW_RECT') {
+    assert.deepEqual(cmdRect1.p2, { x: 120, y: 60 });
+  }
+
+  // 4. Circle with diameter prefix D30 -> radius 15
+  const cmdCircD = parseCadCommand('C 20,10 D30');
+  assert.equal(cmdCircD.kind, 'DRAW_CIRCLE');
+  if (cmdCircD.kind === 'DRAW_CIRCLE') {
+    assert.deepEqual(cmdCircD.center, { x: 20, y: 10 });
+    assert.equal(cmdCircD.radius, 15);
+  }
+
+  // 5. Variable assignment shorthand & explicit VAR
+  const cmdVar1 = parseCadCommand('W = 120');
+  assert.equal(cmdVar1.kind, 'SET_PARAM');
+  if (cmdVar1.kind === 'SET_PARAM') {
+    assert.equal(cmdVar1.name, 'W');
+    assert.equal(cmdVar1.expression, '120');
+  }
+  const cmdVar2 = parseCadCommand('VAR H = W * 0.5');
+  assert.equal(cmdVar2.kind, 'SET_PARAM');
+  if (cmdVar2.kind === 'SET_PARAM') {
+    assert.equal(cmdVar2.name, 'H');
+    assert.equal(cmdVar2.expression, 'W * 0.5');
+  }
+
+  // 6. Formula-based DIM, OFFSET, TRIM, EXTEND, FIT, DXF
+  const cmdDim = parseCadCommand('DIM W/2');
+  assert.equal(cmdDim.kind, 'SET_DIMENSION');
+  if (cmdDim.kind === 'SET_DIMENSION') {
+    assert.equal(cmdDim.expression, 'W/2');
+  }
+  const cmdOff = parseCadCommand('O 12.5');
+  assert.equal(cmdOff.kind, 'SET_OFFSET_DISTANCE');
+  if (cmdOff.kind === 'SET_OFFSET_DISTANCE') {
+    assert.equal(cmdOff.distance, 12.5);
+  }
+  assert.deepEqual(parseCadCommand('TR'), { kind: 'SET_TOOL', tool: 'TRIM', label: '修剪' });
+  assert.deepEqual(parseCadCommand('EX'), { kind: 'SET_TOOL', tool: 'EXTEND', label: '延伸' });
+  assert.deepEqual(parseCadCommand('FIT'), { kind: 'ACTION', action: 'FIT' });
+  assert.deepEqual(parseCadCommand('DXF'), { kind: 'ACTION', action: 'EXPORT_DXF' });
+
+  // 7. Suggestions return matching entries
+  const sugg = getCommandSuggestions('O');
+  assert.ok(
+    sugg.some((s) => s.command === 'OFFSET' || s.aliases.includes('O')),
+    'Autocomplete for O should include OFFSET'
+  );
+});
+
+test('Test 44: Dual-mode ToolRail layout covers all 16 ToolModes in both PALETTE (Plan B) and FLYOUT (Plan A) modes with slot memory', () => {
+  const allExpectedTools = Object.keys(TOOL_SHORTCUTS).sort();
+  assert.equal(allExpectedTools.length, 16);
+
+  // 1. Plan B (2-column palette) covers every ToolMode exactly once across 3 sections
+  const paletteTools = TOOL_PALETTE_SECTIONS.flatMap((s) => s.tools);
+  assert.equal(paletteTools.length, 16);
+  assert.deepEqual([...paletteTools].sort(), allExpectedTools);
+
+  // 2. Plan A (collapsed 10-slot flyout rail) covers every ToolMode exactly once
+  assert.equal(TOOL_FLYOUT_SLOTS.length, 10);
+  const flyoutTools = TOOL_FLYOUT_SLOTS.flatMap((s) => s.tools);
+  assert.equal(flyoutTools.length, 16);
+  assert.deepEqual([...flyoutTools].sort(), allExpectedTools);
+
+  // 3. Flyout slot memory updates and resolves cleanly
+  const trimSlot = findFlyoutSlotForTool('OFFSET')!;
+  assert.equal(trimSlot.id, 'trim-group');
+  assert.deepEqual(trimSlot.tools, ['TRIM', 'EXTEND', 'OFFSET']);
+
+  // Initially defaults to TRIM
+  let memory = {};
+  assert.equal(resolveSlotDisplayTool(trimSlot, 'SELECT', memory), 'TRIM');
+  // Switching to OFFSET updates slot memory so slot displays OFFSET even after returning to SELECT
+  memory = updateLastUsedSlotMap(memory, 'OFFSET');
+  assert.equal(resolveSlotDisplayTool(trimSlot, 'SELECT', memory), 'OFFSET');
+  // Active tool inside the slot always wins immediately
+  assert.equal(resolveSlotDisplayTool(trimSlot, 'EXTEND', memory), 'EXTEND');
+
+  // 4. Mode toggle alternates cleanly
+  assert.equal(toggleToolRailMode('PALETTE'), 'FLYOUT');
+  assert.equal(toggleToolRailMode('FLYOUT'), 'PALETTE');
+});
+
+

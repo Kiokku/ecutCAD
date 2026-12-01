@@ -2,6 +2,7 @@
  * Unified CAD Document Helpers & AutoCAD DXF Exporter
  */
 
+import { DxfExportOptions, exportDocumentToStandardDXF } from './dxfExport';
 import {
   ArcEntity,
   CadConstraint,
@@ -18,6 +19,7 @@ import {
   LayerId,
   LineEntity,
   PointId,
+  SketchParameter,
 } from './types';
 
 function createInitialDocumentLayers(): Record<LayerId, CadLayer> {
@@ -116,6 +118,13 @@ export function cloneDocument(doc: CadDocument): CadDocument {
       layers[lid] = { ...layer };
     }
   }
+  let parameters: Record<string, SketchParameter> | undefined;
+  if (doc.parameters) {
+    parameters = {};
+    for (const [pname, param] of Object.entries(doc.parameters)) {
+      parameters[pname] = { ...param };
+    }
+  }
   return {
     ...doc,
     points,
@@ -123,6 +132,7 @@ export function cloneDocument(doc: CadDocument): CadDocument {
     constraints,
     ...(groups ? { groups } : {}),
     ...(layers ? { layers } : {}),
+    ...(parameters ? { parameters } : {}),
     ...(doc.activeLayerId ? { activeLayerId: doc.activeLayerId } : {}),
   };
 }
@@ -419,94 +429,9 @@ export function computeDocumentBounds(doc: CadDocument): {
 }
 
 /**
- * Export unified CAD document to standard ASCII AutoCAD DXF (R12 compatible).
+ * Export unified CAD document to standard ASCII AutoCAD DXF (AC1009 / R12 compatible)
+ * including HEADER, TABLES (LTYPE + LAYER), ENTITIES, and optional dimension TEXT layer.
  */
-export function exportDocumentToDXF(doc: CadDocument): string {
-  const lines: string[] = [
-    '0',
-    'SECTION',
-    '2',
-    'HEADER',
-    '9',
-    '$INSUNITS',
-    '70',
-    '4', // Millimeters
-    '0',
-    'ENDSEC',
-    '0',
-    'SECTION',
-    '2',
-    'ENTITIES',
-  ];
-
-  for (const e of Object.values(doc.entities)) {
-    if (e.type === 'LINE') {
-      const p1 = doc.points[e.p1];
-      const p2 = doc.points[e.p2];
-      if (!p1 || !p2) continue;
-      lines.push(
-        '0',
-        'LINE',
-        '5',
-        e.handle,
-        '8',
-        e.layer,
-        '10',
-        p1.x.toFixed(4),
-        '20',
-        p1.y.toFixed(4),
-        '11',
-        p2.x.toFixed(4),
-        '21',
-        p2.y.toFixed(4)
-      );
-    } else if (e.type === 'CIRCLE') {
-      const c = doc.points[e.center];
-      if (!c) continue;
-      lines.push(
-        '0',
-        'CIRCLE',
-        '5',
-        e.handle,
-        '8',
-        e.layer,
-        '10',
-        c.x.toFixed(4),
-        '20',
-        c.y.toFixed(4),
-        '40',
-        e.radius.toFixed(4)
-      );
-    } else if (e.type === 'ARC') {
-      const c = doc.points[e.center];
-      const p1 = doc.points[e.p1];
-      const p2 = doc.points[e.p2];
-      if (!c || !p1 || !p2) continue;
-      const a1 = ((Math.atan2(p1.y - c.y, p1.x - c.x) * 180) / Math.PI + 360) % 360;
-      const a2 = ((Math.atan2(p2.y - c.y, p2.x - c.x) * 180) / Math.PI + 360) % 360;
-      const startAng = e.ccw ? a1 : a2;
-      const endAng = e.ccw ? a2 : a1;
-      lines.push(
-        '0',
-        'ARC',
-        '5',
-        e.handle,
-        '8',
-        e.layer,
-        '10',
-        c.x.toFixed(4),
-        '20',
-        c.y.toFixed(4),
-        '40',
-        e.radius.toFixed(4),
-        '50',
-        startAng.toFixed(4),
-        '51',
-        endAng.toFixed(4)
-      );
-    }
-  }
-
-  lines.push('0', 'ENDSEC', '0', 'EOF');
-  return lines.join('\n');
+export function exportDocumentToDXF(doc: CadDocument, options?: DxfExportOptions): string {
+  return exportDocumentToStandardDXF(doc, options).dxf;
 }

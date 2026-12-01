@@ -355,3 +355,245 @@ export function findMinimalSpanningSubset(
   }
   return active;
 }
+
+/**
+ * Solve the damped least-squares problem:
+ *   min_{x} || [J; sqrt(lambda) * I] x - [-r; 0] ||_2
+ * directly via Householder QR factorization WITHOUT forming normal equations J^T J.
+ *
+ * Benefits over (J^T J + lambda I) x = -J^T r:
+ * - Preserves condition number kappa(J) instead of squaring it to kappa(J)^2.
+ * - Numerically stable for near-tangent / ill-conditioned CAD constraint Jacobians.
+ * - Guaranteed full column rank whenever lambda > 0.
+ */
+export function solveDampedLeastSquaresQR(
+  J: number[][],
+  r: number[],
+  lambda: number
+): number[] | null {
+  const m = J.length;
+  const n = m > 0 ? J[0].length : 0;
+  if (n === 0) return [];
+
+  const sqrtLam = Math.sqrt(Math.max(1e-14, lambda));
+  const totalRows = m + n;
+
+  // Build augmented matrix A = [J; sqrtLam * I] and rhs b = [-r; 0]
+  const A: number[][] = new Array(totalRows);
+  const b = new Float64Array(totalRows);
+  for (let i = 0; i < m; i++) {
+    A[i] = [...J[i]];
+    b[i] = -r[i];
+  }
+  for (let j = 0; j < n; j++) {
+    const row = new Array<number>(n).fill(0);
+    row[j] = sqrtLam;
+    A[m + j] = row;
+    b[m + j] = 0;
+  }
+
+  // Householder QR reduction of A into upper-triangular R (top n rows)
+  for (let k = 0; k < n; k++) {
+    let normSq = 0;
+    for (let i = k; i < totalRows; i++) {
+      const val = A[i][k];
+      normSq += val * val;
+    }
+    const norm = Math.sqrt(normSq);
+    if (norm < 1e-15) return null;
+
+    const alpha = A[k][k] >= 0 ? -norm : norm;
+    const v0 = A[k][k] - alpha;
+    const vNormSq = normSq - A[k][k] * A[k][k] + v0 * v0;
+    if (vNormSq < 1e-30) continue;
+
+    // Store Householder vector implicitly: v[k] = v0, v[i] = A[i][k] for i > k
+    const beta = 2.0 / vNormSq;
+
+    // Apply reflection to remaining columns k+1 .. n-1
+    A[k][k] = alpha;
+    for (let col = k + 1; col < n; col++) {
+      let dotVal = v0 * A[k][col];
+      for (let i = k + 1; i < totalRows; i++) {
+        dotVal += A[i][k] * A[i][col];
+      }
+      const scale = beta * dotVal;
+      if (scale === 0) continue;
+      A[k][col] -= scale * v0;
+      for (let i = k + 1; i < totalRows; i++) {
+        A[i][col] -= scale * A[i][k];
+      }
+    }
+
+    // Apply reflection to RHS vector b
+    let dotB = v0 * b[k];
+    for (let i = k + 1; i < totalRows; i++) {
+      dotB += A[i][k] * b[i];
+    }
+    const scaleB = beta * dotB;
+    if (scaleB !== 0) {
+      b[k] -= scaleB * v0;
+      for (let i = k + 1; i < totalRows; i++) {
+        b[i] -= scaleB * A[i][k];
+      }
+    }
+  }
+
+  // Back-substitution on upper-triangular R * x = b[0..n-1]
+  const x = new Array<number>(n).fill(0);
+  for (let i = n - 1; i >= 0; i--) {
+    const diag = A[i][i];
+    if (Math.abs(diag) < 1e-14) return null;
+    let sum = b[i];
+    for (let j = i + 1; j < n; j++) {
+      sum -= A[i][j] * x[j];
+    }
+    const val = sum / diag;
+    if (!Number.isFinite(val)) return null;
+    x[i] = val;
+  }
+  return x;
+}
+
+export interface JacobiSvdResult {
+  /** Left singular vectors U (m x k) where k = min(m, n) */
+  U: number[][];
+  /** Singular values (length k, sorted descending) */
+  S: number[];
+  /** Right singular vectors V (n x k) */
+  V: number[][];
+}
+
+/**
+ * One-sided Jacobi SVD for dense matrix A (m x n): A ≈ U * diag(S) * V^T.
+ * Handles square, tall (over-determined), and wide (under-determined) systems.
+ */
+export function computeJacobiSVD(
+  A: number[][],
+  maxSweeps = 35,
+  eps = 1e-12
+): JacobiSvdResult {
+  const m = A.length;
+  const n = m > 0 ? A[0].length : 0;
+  if (m === 0 || n === 0) return { U: [], S: [], V: [] };
+
+  // If wide (m < n), compute SVD of A^T and swap U/V
+  if (m < n) {
+    const AT: number[][] = Array.from({ length: n }, (_, j) =>
+      Array.from({ length: m }, (_, i) => A[i][j])
+    );
+    const res = computeJacobiSVD(AT, maxSweeps, eps);
+    return { U: res.V, S: res.S, V: res.U };
+  }
+
+  // Working copy B (m x n) whose columns become U * diag(S), and V (n x n) = I
+  const B: number[][] = A.map((row) => [...row]);
+  const V: number[][] = Array.from({ length: n }, (_, i) => {
+    const row = new Array<number>(n).fill(0);
+    row[i] = 1;
+    return row;
+  });
+
+  for (let sweep = 0; sweep < maxSweeps; sweep++) {
+    let converged = true;
+    for (let p = 0; p < n - 1; p++) {
+      for (let q = p + 1; q < n; q++) {
+        let app = 0;
+        let aqq = 0;
+        let apq = 0;
+        for (let i = 0; i < m; i++) {
+          const bp = B[i][p];
+          const bq = B[i][q];
+          app += bp * bp;
+          aqq += bq * bq;
+          apq += bp * bq;
+        }
+        if (Math.abs(apq) <= eps * Math.sqrt(app * aqq)) continue;
+        converged = false;
+
+        const tau = (aqq - app) / (2 * apq);
+        const t =
+          tau >= 0
+            ? 1 / (tau + Math.sqrt(1 + tau * tau))
+            : -1 / (-tau + Math.sqrt(1 + tau * tau));
+        const c = 1 / Math.sqrt(1 + t * t);
+        const s = t * c;
+
+        for (let i = 0; i < m; i++) {
+          const bp = B[i][p];
+          const bq = B[i][q];
+          B[i][p] = c * bp - s * bq;
+          B[i][q] = s * bp + c * bq;
+        }
+        for (let i = 0; i < n; i++) {
+          const vp = V[i][p];
+          const vq = V[i][q];
+          V[i][p] = c * vp - s * vq;
+          V[i][q] = s * vp + c * vq;
+        }
+      }
+    }
+    if (converged) break;
+  }
+
+  const norms = new Array<number>(n);
+  for (let j = 0; j < n; j++) {
+    let s = 0;
+    for (let i = 0; i < m; i++) s += B[i][j] * B[i][j];
+    norms[j] = Math.sqrt(s);
+  }
+
+  // Sort singular values descending
+  const order = Array.from({ length: n }, (_, i) => i).sort((a, b) => norms[b] - norms[a]);
+  const S = order.map((j) => norms[j]);
+  const U: number[][] = Array.from({ length: m }, () => new Array<number>(n).fill(0));
+  const VSorted: number[][] = Array.from({ length: n }, () => new Array<number>(n).fill(0));
+
+  for (let k = 0; k < n; k++) {
+    const col = order[k];
+    const sig = norms[col];
+    for (let i = 0; i < m; i++) {
+      U[i][k] = sig > 1e-14 ? B[i][col] / sig : 0;
+    }
+    for (let i = 0; i < n; i++) {
+      VSorted[i][k] = V[i][col];
+    }
+  }
+
+  return { U, S, V: VSorted };
+}
+
+/**
+ * Solve min || J x + r ||_2 + lambda || x ||_2 via damped Jacobi-SVD pseudoinverse.
+ * Returns the unique minimum-norm least-squares step even for rank-deficient systems.
+ */
+export function solveLeastSquaresSVD(
+  J: number[][],
+  r: number[],
+  lambda = 0
+): number[] {
+  const m = J.length;
+  const n = m > 0 ? J[0].length : 0;
+  if (n === 0) return [];
+
+  const { U, S, V } = computeJacobiSVD(J);
+  const k = S.length;
+  const maxS = k > 0 ? S[0] : 0;
+  const cutoff = Math.max(1e-11, maxS * 1e-10);
+
+  const x = new Array<number>(n).fill(0);
+  for (let j = 0; j < k; j++) {
+    const sig = S[j];
+    if (sig <= cutoff) continue;
+    let utNegR = 0;
+    for (let i = 0; i < m; i++) {
+      utNegR -= U[i][j] * r[i];
+    }
+    const factor = (sig / (sig * sig + lambda)) * utNegR;
+    for (let i = 0; i < n; i++) {
+      x[i] += factor * V[i][j];
+    }
+  }
+  return x;
+}
+

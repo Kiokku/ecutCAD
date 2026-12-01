@@ -12,8 +12,10 @@ import {
   BooleanOpType,
   ClosedContour,
 } from './cad/booleanOps';
+import { parseCadCommand } from './cad/commandParser';
 import { ConstraintFilterValue } from './cad/constraintFilter';
 import { diagnoseUnderConstrainedDof } from './cad/dofDiagnosis';
+import { evaluateDocumentFormulas } from './cad/expressions';
 import {
   addArc,
   addCircle,
@@ -73,7 +75,17 @@ import {
   CONSTRUCTION_TOGGLE_SHORTCUT,
   resolveKeyboardShortcut,
 } from './cad/shortcuts';
-import { solveDocument, validateDimensionValueChange } from './cad/solver';
+import {
+  applyExtendAtPoint,
+  applyOffsetEntity,
+  applyTrimAtPoint,
+} from './cad/sketchEditOps';
+import {
+  solveDocument,
+  validateDimensionExpressionChange,
+  validateDimensionValueChange,
+  validateParameterUpdate,
+} from './cad/solver';
 import {
   buildProjectFilename,
   deleteSketchFromLibrary,
@@ -158,8 +170,10 @@ export default function App() {
 
   const [chamferSize, setChamferSize] = useState<number>(10);
   const [filletRadius, setFilletRadius] = useState<number>(10);
+  const [offsetDistance, setOffsetDistance] = useState<number>(10);
   const [chamferFirstLine, setChamferFirstLine] = useState<EntityId | null>(null);
   const [dimFirstEntity, setDimFirstEntity] = useState<EntityId | null>(null);
+  const lastCommandPointRef = useRef<Vec2>({ x: 0, y: 0 });
 
   const [autoOptions, setAutoOptions] = useState<AutoConstrainOptions>(
     DEFAULT_AUTO_CONSTRAIN_OPTIONS
@@ -1420,6 +1434,281 @@ export default function App() {
     [commitDoc, doc]
   );
 
+  // Formula-aware dimension expression editor (supports plain numbers & formulas like "W / 2")
+  const handleEditDimensionExpression = useCallback(
+    (constraintId: ConstraintId, rawExpr: string) => {
+      const res = validateDimensionExpressionChange(doc, constraintId, rawExpr);
+      if (!res.ok || !res.solvedDoc) {
+        const c = doc.constraints[constraintId];
+        setBanner({
+          kind: 'conflict',
+          title: '尺寸/公式求解失败',
+          detail: res.error ?? '当前尺寸表达式与其他几何约束冲突。',
+          conflictEntities: c?.entities ?? [],
+        });
+        return;
+      }
+      commitDoc(res.solvedDoc);
+      const valText = (res.resolvedValue ?? 0).toFixed(1);
+      setBanner({
+        kind: 'success',
+        title: res.formula
+          ? `尺寸公式已绑定：=${res.formula}（${valText}）`
+          : `尺寸已更新为 ${valText}`,
+        detail: res.formula
+          ? '后续修改关联参数变量时，该尺寸与草图几何将自动联动求解。'
+          : '所有关联图元已按几何约束实时联动更新。',
+      });
+    },
+    [commitDoc, doc]
+  );
+
+  // Named sketch parameter upsert (cascades to all dependent parameters & formula dimensions)
+  const handleUpsertParameter = useCallback(
+    (name: string, expression: string): boolean => {
+      const res = validateParameterUpdate(doc, name, expression);
+      if (!res.ok || !res.solvedDoc) {
+        setBanner({
+          kind: 'conflict',
+          title: `参数 ${name.trim() || '(未命名)'} 更新失败`,
+          detail: res.error ?? '参数表达式无效或引起约束冲突。',
+        });
+        return false;
+      }
+      commitDoc(res.solvedDoc);
+      setBanner({
+        kind: 'success',
+        title: `参数 ${name.trim()} = ${expression.trim()}（=${(res.evaluatedValue ?? 0).toFixed(2)}）`,
+        detail:
+          (res.updatedConstraintCount ?? 0) > 0
+            ? `已自动联动重算 ${res.updatedConstraintCount} 项公式驱动尺寸并完成草图求解。`
+            : '变量已保存，可在任意驱动尺寸中输入该变量名或公式（如 W/2）。',
+      });
+      return true;
+    },
+    [commitDoc, doc]
+  );
+
+  const handleDeleteParameter = useCallback(
+    (name: string) => {
+      if (!doc.parameters?.[name]) return;
+      const next = cloneDocument(doc);
+      if (next.parameters) {
+        delete next.parameters[name];
+        if (Object.keys(next.parameters).length === 0) {
+          delete next.parameters;
+        }
+      }
+      // Detach any formula referencing the deleted variable while preserving its current numeric value
+      for (const c of Object.values(next.constraints)) {
+        if (c.formula && new RegExp(`\\b${name}\\b`).test(c.formula)) {
+          delete c.formula;
+        }
+      }
+      commitDoc(next);
+      setBanner({
+        kind: 'info',
+        title: `已删除参数变量 ${name}`,
+        detail: '引用该变量的尺寸已保持当前数值并解除公式绑定。',
+      });
+    },
+    [commitDoc, doc]
+  );
+
+  // High-frequency sketch editing tools: TRIM / EXTEND / OFFSET
+  const handleTrimAtPoint = useCallback(
+    (pt: Vec2, tolerance: number) => {
+      const res = applyTrimAtPoint(doc, pt, tolerance);
+      if (!res.ok) {
+        setBanner({ kind: 'info', title: '无法修剪', detail: res.message });
+        return;
+      }
+      commitDoc(res.doc);
+      setSelectedEntities(res.createdEntityIds);
+      setSelectedPoints([]);
+      setBanner({ kind: 'success', title: '修剪完成', detail: res.message });
+    },
+    [commitDoc, doc]
+  );
+
+  const handleExtendAtPoint = useCallback(
+    (pt: Vec2, tolerance: number) => {
+      const res = applyExtendAtPoint(doc, pt, tolerance);
+      if (!res.ok) {
+        setBanner({ kind: 'info', title: '无法延伸', detail: res.message });
+        return;
+      }
+      commitDoc(res.doc);
+      setSelectedEntities(res.createdEntityIds);
+      setSelectedPoints([]);
+      setBanner({ kind: 'success', title: '延伸完成', detail: res.message });
+    },
+    [commitDoc, doc]
+  );
+
+  const handleOffsetEntity = useCallback(
+    (
+      entityId: EntityId,
+      cursorPt: Vec2,
+      distance: number,
+      opts: { parametric: boolean; offsetContour: boolean }
+    ) => {
+      const activeLayer = getActiveLayer(doc);
+      const layerId = !activeLayer.locked && activeLayer.visible ? activeLayer.id : undefined;
+      const res = applyOffsetEntity(doc, entityId, cursorPt, distance, {
+        parametric: opts.parametric,
+        offsetContour: opts.offsetContour,
+        layerId,
+      });
+      if (!res.ok) {
+        setBanner({ kind: 'conflict', title: '等距偏移失败', detail: res.message });
+        return;
+      }
+      commitDoc(res.doc);
+      setSelectedEntities(res.createdEntityIds);
+      setSelectedPoints([]);
+      setBanner({ kind: 'success', title: '等距偏移完成', detail: res.message });
+    },
+    [commitDoc, doc]
+  );
+
+  // Lightweight CAD command bar executor
+  const handleExecuteCommand = useCallback(
+    (raw: string): { ok: boolean; message: string } => {
+      const env = evaluateDocumentFormulas(doc).env;
+      const parsed = parseCadCommand(raw, env, lastCommandPointRef.current);
+
+      switch (parsed.kind) {
+        case 'ERROR':
+          return { ok: false, message: parsed.error };
+        case 'SET_TOOL':
+          handleSelectTool(parsed.tool);
+          return { ok: true, message: `已切换至「${parsed.label}」工具` };
+        case 'SET_OFFSET_DISTANCE':
+          setOffsetDistance(parsed.distance);
+          handleSelectTool('OFFSET');
+          return { ok: true, message: `已切换至等距偏移（间距 ${parsed.distance.toFixed(1)}mm）` };
+        case 'SET_FILLET_RADIUS':
+          setFilletRadius(parsed.radius);
+          handleSelectTool('FILLET');
+          return { ok: true, message: `已切换至倒圆角（R=${parsed.radius.toFixed(1)}mm）` };
+        case 'SET_CHAMFER_DIST':
+          setChamferSize(parsed.distance);
+          handleSelectTool('CHAMFER');
+          return { ok: true, message: `已切换至倒角（C=${parsed.distance.toFixed(1)}mm）` };
+        case 'DRAW_LINE':
+          handleCreateLine(parsed.p1, parsed.p2);
+          lastCommandPointRef.current = parsed.p2;
+          return {
+            ok: true,
+            message: `已绘制直线 (${parsed.p1.x.toFixed(1)},${parsed.p1.y.toFixed(1)}) → (${parsed.p2.x.toFixed(1)},${parsed.p2.y.toFixed(1)})`,
+          };
+        case 'DRAW_RECT':
+          handleCreateRect(parsed.p1.x, parsed.p1.y, parsed.p2.x, parsed.p2.y);
+          lastCommandPointRef.current = parsed.p2;
+          return {
+            ok: true,
+            message: `已绘制参数化矩形 ${Math.abs(parsed.p2.x - parsed.p1.x).toFixed(1)} × ${Math.abs(parsed.p2.y - parsed.p1.y).toFixed(1)} mm`,
+          };
+        case 'DRAW_CIRCLE':
+          handleCreateCircle(parsed.center, parsed.radius);
+          lastCommandPointRef.current = parsed.center;
+          return {
+            ok: true,
+            message: `已绘制圆 心(${parsed.center.x.toFixed(1)},${parsed.center.y.toFixed(1)}) Ø${(parsed.radius * 2).toFixed(1)}mm`,
+          };
+        case 'DRAW_ARC': {
+          const sRad = (parsed.startDeg * Math.PI) / 180;
+          const eRad = (parsed.endDeg * Math.PI) / 180;
+          const p1 = {
+            x: parsed.center.x + parsed.radius * Math.cos(sRad),
+            y: parsed.center.y + parsed.radius * Math.sin(sRad),
+          };
+          const p2 = {
+            x: parsed.center.x + parsed.radius * Math.cos(eRad),
+            y: parsed.center.y + parsed.radius * Math.sin(eRad),
+          };
+          handleCreateArc(parsed.center, p1, p2, parsed.radius);
+          lastCommandPointRef.current = p2;
+          return {
+            ok: true,
+            message: `已绘制圆弧 R${parsed.radius.toFixed(1)}mm (${parsed.startDeg}°→${parsed.endDeg}°)`,
+          };
+        }
+        case 'SET_PARAM': {
+          const ok = handleUpsertParameter(parsed.name, parsed.expression);
+          return ok
+            ? { ok: true, message: `已更新参数 ${parsed.name} = ${parsed.expression}` }
+            : { ok: false, message: `参数 ${parsed.name} 更新失败，请检查表达式或约束冲突` };
+        }
+        case 'SET_DIMENSION': {
+          // Find dimensional constraint matching selected entity, or fallback to first dimensional constraint
+          const dims = Object.values(doc.constraints).filter(
+            (c) => CONSTRAINT_META[c.type].isDimensional
+          );
+          const matched =
+            dims.find((c) => c.entities.some((eid) => selectedEntities.includes(eid))) ?? dims[0];
+          if (!matched) {
+            return { ok: false, message: '当前没有可修改的驱动尺寸，请先用 D 工具添加尺寸标注。' };
+          }
+          const res = validateDimensionExpressionChange(doc, matched.id, parsed.expression);
+          if (!res.ok || !res.solvedDoc) {
+            return { ok: false, message: res.error ?? '尺寸更新失败。' };
+          }
+          commitDoc(res.solvedDoc);
+          return {
+            ok: true,
+            message: `已将 ${matched.id} 更新为 ${parsed.expression}（${(res.resolvedValue ?? 0).toFixed(1)}）`,
+          };
+        }
+        case 'ACTION': {
+          if (parsed.action === 'FIT') {
+            setFitTrigger((n) => n + 1);
+            return { ok: true, message: '已居中适应画布' };
+          }
+          if (parsed.action === 'UNDO') {
+            handleUndo();
+            return { ok: true, message: '已执行撤销' };
+          }
+          if (parsed.action === 'REDO') {
+            handleRedo();
+            return { ok: true, message: '已执行重做' };
+          }
+          if (parsed.action === 'AUTO_CONSTRAIN') {
+            const { doc: nextDoc, report } = runAutoConstrain(doc, autoOptions);
+            commitDoc(nextDoc);
+            setAutoReport(report);
+            return { ok: true, message: `自动约束完成：DOF ${report.dofBefore} → ${report.dofAfter}` };
+          }
+          if (parsed.action === 'EXPORT_DXF') {
+            setShowArchiveModal(true);
+            return { ok: true, message: '已打开标准 ASCII DXF 导出窗口' };
+          }
+          if (parsed.action === 'DELETE') {
+            handleDeleteSelected();
+            return { ok: true, message: '已删除所选图元' };
+          }
+          return { ok: false, message: '未支持的操作' };
+        }
+      }
+    },
+    [
+      autoOptions,
+      commitDoc,
+      doc,
+      handleCreateArc,
+      handleCreateCircle,
+      handleCreateLine,
+      handleCreateRect,
+      handleDeleteSelected,
+      handleRedo,
+      handleSelectTool,
+      handleUndo,
+      handleUpsertParameter,
+      selectedEntities,
+    ]
+  );
+
   // Auto-Constrain execution
   const handleRunAutoConstrain = useCallback(() => {
     if (Object.keys(doc.entities).length === 0) {
@@ -2017,8 +2306,6 @@ export default function App() {
         <ToolRail
           tool={tool}
           onSelectTool={handleSelectTool}
-          booleanLivePreview={booleanLivePreview}
-          onToggleBooleanLivePreview={() => setBooleanLivePreview((v) => !v)}
           canUndo={historyPast.length > 0}
           canRedo={historyFuture.length > 0}
           hasSelection={selectedEntities.length > 0}
@@ -2068,8 +2355,15 @@ export default function App() {
             onDimensionToolPick={handleDimensionToolPick}
             onDragPoints={handleDragPoints}
             onEditDimensionValue={handleEditDimensionValue}
+            onEditDimensionExpression={handleEditDimensionExpression}
             onSwitchAngleMode={handleSwitchAngleMode}
             onApplySmartConstraint={handleQuickApplyConstraint}
+            offsetDistance={offsetDistance}
+            onChangeOffsetDistance={setOffsetDistance}
+            onTrimAtPoint={handleTrimAtPoint}
+            onExtendAtPoint={handleExtendAtPoint}
+            onOffsetEntity={handleOffsetEntity}
+            onExecuteCommand={handleExecuteCommand}
             booleanOp={booleanOp}
             onChangeBooleanOp={setBooleanOp}
             booleanLivePreview={booleanLivePreview}
@@ -2112,6 +2406,9 @@ export default function App() {
           onDeleteConstraint={handleDeleteConstraint}
           onDeleteEntity={handleDeleteEntity}
           onEditDimensionValue={handleEditDimensionValue}
+          onEditDimensionExpression={handleEditDimensionExpression}
+          onUpsertParameter={handleUpsertParameter}
+          onDeleteParameter={handleDeleteParameter}
           onSwitchAngleMode={handleSwitchAngleMode}
           autoOptions={autoOptions}
           onChangeAutoOptions={setAutoOptions}

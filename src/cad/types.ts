@@ -113,6 +113,8 @@ export interface CadConstraint {
   points?: PointId[];
   /** Dimensional value: mm for DISTANCE/RADIUS/DIAMETER, degrees for ANGLE */
   value?: number;
+  /** Optional parametric formula expression (e.g. "W / 2", "D1 * 0.5 + 4") driving `value` */
+  formula?: string;
   /**
    * For ANGLE constraints: physical ray signs [+1|-1, +1|-1] applied to (p2 - p1) of
    * entities[0] and entities[1] so both rays emanate from the corner vertex along the
@@ -138,6 +140,17 @@ export interface CadConstraint {
   labelOffset?: { x: number; y: number };
 }
 
+export interface SketchParameter {
+  /** Valid identifier such as "W", "H", "D_bolt" */
+  name: string;
+  /** Formula expression string such as "120" or "W * 0.5 + 10" */
+  expression: string;
+  /** Last evaluated finite numeric value */
+  value: number;
+  /** Optional user note */
+  description?: string;
+}
+
 export interface CadDocument {
   id: string;
   name: string;
@@ -146,6 +159,8 @@ export interface CadDocument {
   points: Record<PointId, CadPoint>;
   entities: Record<EntityId, CadEntity>;
   constraints: Record<ConstraintId, CadConstraint>;
+  /** User-defined named sketch parameters (variables & formulas) */
+  parameters?: Record<string, SketchParameter>;
   groups?: Record<GroupId, EntityGroup>;
   layers?: Record<LayerId, CadLayer>;
   activeLayerId?: LayerId;
@@ -187,6 +202,10 @@ export interface SolveResult {
   points: Record<PointId, CadPoint>;
   /** Updated entities map (radii may be updated by solver) */
   entities: Record<EntityId, CadEntity>;
+  /** Number of independent connected constraint blocks solved separately */
+  blockCount?: number;
+  /** Underlying numerical factorization method */
+  solverMethod?: 'BLOCK_QR_LM' | 'BLOCK_SVD_LM';
 }
 
 export type OverConstraintKind = 'REDUNDANT' | 'CONTRADICTORY' | 'INVALID_TARGET';
@@ -208,6 +227,9 @@ export type ToolMode =
   | 'RECTANGLE'
   | 'CIRCLE'
   | 'ARC'
+  | 'TRIM'
+  | 'EXTEND'
+  | 'OFFSET'
   | 'ROTATE'
   | 'MIRROR'
   | 'ARRAY'

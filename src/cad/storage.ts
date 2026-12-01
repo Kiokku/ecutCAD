@@ -132,6 +132,9 @@ function isValidConstraint(c: unknown): c is CadConstraint {
   if (c.value !== undefined && (typeof c.value !== 'number' || !Number.isFinite(c.value))) {
     return false;
   }
+  if (c.formula !== undefined && typeof c.formula !== 'string') {
+    return false;
+  }
   if (c.offsetVec !== undefined) {
     if (
       !isRecord(c.offsetVec) ||
@@ -257,6 +260,21 @@ export function isValidCadDocument(doc: unknown): doc is CadDocument {
 
   if (doc.activeLayerId !== undefined && typeof doc.activeLayerId !== 'string') {
     return false;
+  }
+
+  if (doc.parameters !== undefined) {
+    if (!isRecord(doc.parameters)) return false;
+    for (const [pname, param] of Object.entries(doc.parameters)) {
+      if (!isRecord(param)) return false;
+      if (
+        param.name !== pname ||
+        typeof param.expression !== 'string' ||
+        typeof param.value !== 'number' ||
+        !Number.isFinite(param.value)
+      ) {
+        return false;
+      }
+    }
   }
 
   return true;

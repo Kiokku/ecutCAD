@@ -21,7 +21,7 @@ import {
   exportArchiveToMarkdown,
   sanitizeArchiveFilename,
 } from '../cad/archiveExport';
-import { exportDocumentToDXF } from '../cad/document';
+import { DxfExportOptions, exportDocumentToStandardDXF } from '../cad/dxfExport';
 import { buildProjectFilename, serializeProjectFile } from '../cad/storage';
 import { exportDocumentToSVG, SvgExportOptions } from '../cad/svgExport';
 import { CadDocument, SolveResult } from '../cad/types';
@@ -59,6 +59,10 @@ export const ArchiveExportModal: React.FC<ArchiveExportModalProps> = ({
     includeConstraints: true,
     includeTitleBlock: true,
   });
+  const [dxfOptions, setDxfOptions] = useState<Required<Pick<DxfExportOptions, 'visibleLayersOnly' | 'includeDimensionText'>>>({
+    visibleLayersOnly: false,
+    includeDimensionText: true,
+  });
   const [copied, setCopied] = useState(false);
   const [lastDownloaded, setLastDownloaded] = useState<string | null>(null);
 
@@ -80,17 +84,24 @@ export const ArchiveExportModal: React.FC<ArchiveExportModalProps> = ({
 
   const csvPayload = useMemo(() => exportArchiveToCSV(report), [report]);
   const mdPayload = useMemo(() => exportArchiveToMarkdown(report), [report]);
-  const dxfPayload = useMemo(() => exportDocumentToDXF(doc), [doc]);
+  const dxfExport = useMemo(
+    () => exportDocumentToStandardDXF(doc, dxfOptions),
+    [doc, dxfOptions]
+  );
+  const dxfPayload = dxfExport.dxf;
   const dxfStats = useMemo(() => {
     const entities = Object.values(doc.entities);
     return {
-      total: entities.length,
+      total: dxfExport.entityCount,
       lines: entities.filter((e) => e.type === 'LINE').length,
       circles: entities.filter((e) => e.type === 'CIRCLE').length,
       arcs: entities.filter((e) => e.type === 'ARC').length,
+      layers: dxfExport.layerCount,
+      ltypes: dxfExport.ltypeCount,
+      annotations: dxfExport.annotationCount,
       byteSize: new Blob([dxfPayload]).size,
     };
-  }, [doc.entities, dxfPayload]);
+  }, [doc.entities, dxfExport, dxfPayload]);
   const svgExport = useMemo(
     () => exportDocumentToSVG(doc, solveResult, svgOptions),
     [doc, solveResult, svgOptions]
@@ -613,18 +624,45 @@ export const ArchiveExportModal: React.FC<ArchiveExportModalProps> = ({
         ) : previewMode === 'dxf' ? (
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden" data-testid="archive-dxf-panel">
             <div className="px-5 py-2.5 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
-              <div className="flex items-center gap-3 font-mono tabular-nums text-slate-600">
-                <span className="font-sans font-semibold text-slate-900">AutoCAD R12 DXF (ASCII)</span>
+              <div className="flex items-center gap-2.5 font-mono tabular-nums text-slate-600 flex-wrap">
+                <span className="font-sans font-semibold text-slate-900">标准 ASCII DXF (AC1009)</span>
                 <span className="text-slate-300" aria-hidden="true">|</span>
-                <span>总图元 {dxfStats.total}</span>
+                <span>图层表 {dxfStats.layers}</span>
                 <span className="text-slate-300" aria-hidden="true">|</span>
-                <span>LINE {dxfStats.lines} · CIRCLE {dxfStats.circles} · ARC {dxfStats.arcs}</span>
+                <span>线型表 {dxfStats.ltypes}</span>
+                <span className="text-slate-300" aria-hidden="true">|</span>
+                <span>实体 {dxfStats.total}</span>
+                <span className="text-slate-300" aria-hidden="true">|</span>
+                <span>尺寸文本 {dxfStats.annotations}</span>
                 <span className="text-slate-300" aria-hidden="true">|</span>
                 <span>{(dxfStats.byteSize / 1024).toFixed(1)} KB</span>
               </div>
-              <span className="text-[11px] text-slate-500">
-                可直接导入 AutoCAD / SolidWorks / 中望 CAD / 激光切割 CAM 软件
-              </span>
+              <div className="flex items-center gap-3 text-[11px] text-slate-600">
+                <label className="inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap">
+                  <input
+                    type="checkbox"
+                    checked={dxfOptions.visibleLayersOnly}
+                    data-testid="dxf-toggle-visible-only"
+                    onChange={(e) =>
+                      setDxfOptions((prev) => ({ ...prev, visibleLayersOnly: e.target.checked }))
+                    }
+                    className="rounded border-slate-300 text-blue-600 focus:ring-blue-600 cursor-pointer"
+                  />
+                  仅导出可见图层
+                </label>
+                <label className="inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap">
+                  <input
+                    type="checkbox"
+                    checked={dxfOptions.includeDimensionText}
+                    data-testid="dxf-toggle-dim-text"
+                    onChange={(e) =>
+                      setDxfOptions((prev) => ({ ...prev, includeDimensionText: e.target.checked }))
+                    }
+                    className="rounded border-slate-300 text-blue-600 focus:ring-blue-600 cursor-pointer"
+                  />
+                  附加尺寸文本层
+                </label>
+              </div>
             </div>
             <pre
               data-testid="archive-dxf-preview"

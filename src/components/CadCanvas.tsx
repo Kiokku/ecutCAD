@@ -104,6 +104,11 @@ import {
 } from '../cad/operations';
 import { ANGLE_FLIP_SHORTCUT } from '../cad/shortcuts';
 import { computeEntitiesInMarquee, mergeBoxSelection } from '../cad/selection';
+import {
+  computeExtendPreview,
+  computeOffsetPreview,
+  computeTrimPreview,
+} from '../cad/sketchEditOps';
 import { computeSmartRecommendations } from '../cad/smartRecommendations';
 import {
   ArcEntity,
@@ -122,6 +127,7 @@ import {
   SolveResult,
   ToolMode,
 } from '../cad/types';
+import { CommandBar } from './CommandBar';
 
 export interface CameraState {
   /** World X at canvas center */
@@ -187,8 +193,20 @@ interface CadCanvasProps {
     mode?: DragActionKind
   ) => void;
   onEditDimensionValue: (constraintId: ConstraintId, newValue: number) => void;
+  onEditDimensionExpression?: (constraintId: ConstraintId, rawExpr: string) => void;
   onSwitchAngleMode: (constraintId: ConstraintId, action: AngleSwitchAction) => void;
   onApplySmartConstraint: (candidate: Omit<CadConstraint, 'id'>) => void;
+  offsetDistance?: number;
+  onChangeOffsetDistance?: (dist: number) => void;
+  onTrimAtPoint?: (pt: Vec2, tolerance: number) => void;
+  onExtendAtPoint?: (pt: Vec2, tolerance: number) => void;
+  onOffsetEntity?: (
+    entityId: EntityId,
+    cursorPt: Vec2,
+    distance: number,
+    opts: { parametric: boolean; offsetContour: boolean }
+  ) => void;
+  onExecuteCommand?: (raw: string) => { ok: boolean; message: string };
   booleanOp: BooleanOpType;
   onChangeBooleanOp: (op: BooleanOpType) => void;
   booleanLivePreview: boolean;
@@ -289,8 +307,15 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
   onDimensionToolPick,
   onDragPoints,
   onEditDimensionValue,
+  onEditDimensionExpression,
   onSwitchAngleMode,
   onApplySmartConstraint,
+  offsetDistance = 10,
+  onChangeOffsetDistance,
+  onTrimAtPoint,
+  onExtendAtPoint,
+  onOffsetEntity,
+  onExecuteCommand,
   booleanOp,
   onChangeBooleanOp,
   booleanLivePreview,
@@ -370,6 +395,52 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
     label: string;
     unit: string;
   } | null>(null);
+
+  // OFFSET tool options
+  const [offsetParametric, setOffsetParametric] = useState<boolean>(true);
+  const [offsetContour, setOffsetContour] = useState<boolean>(false);
+
+  // Live hover previews for TRIM / EXTEND / OFFSET
+  const trimPreview = useMemo(() => {
+    if (tool !== 'TRIM') return null;
+    return computeTrimPreview(doc, cursorWorld, Math.max(4, 14 / camera.scale));
+  }, [camera.scale, cursorWorld, doc, tool]);
+
+  const extendPreview = useMemo(() => {
+    if (tool !== 'EXTEND') return null;
+    return computeExtendPreview(doc, cursorWorld, Math.max(4, 14 / camera.scale));
+  }, [camera.scale, cursorWorld, doc, tool]);
+
+  const offsetHoverTargetId = useMemo<EntityId | null>(() => {
+    if (tool !== 'OFFSET') return null;
+    if (hoveredEntityId && doc.entities[hoveredEntityId]) return hoveredEntityId;
+    // Allow generous side-offset proximity so hovering slightly left/right/inside/outside still previews smoothly
+    const maxDist = Math.max(24 / camera.scale, offsetDistance * 1.35);
+    let bestId: EntityId | null = null;
+    let bestDist = maxDist;
+    for (const e of Object.values(doc.entities)) {
+      if (!isEntityVisible(doc, e)) continue;
+      let d = Infinity;
+      if (e.type === 'LINE') {
+        const a = doc.points[e.p1];
+        const b = doc.points[e.p2];
+        if (a && b) d = pointToSegmentDist(cursorWorld, a, b);
+      } else {
+        const c = doc.points[e.center];
+        if (c) d = Math.abs(dist(cursorWorld, c) - e.radius);
+      }
+      if (d < bestDist) {
+        bestDist = d;
+        bestId = e.id;
+      }
+    }
+    return bestId;
+  }, [camera.scale, cursorWorld, doc, hoveredEntityId, offsetDistance, tool]);
+
+  const offsetPreview = useMemo(() => {
+    if (tool !== 'OFFSET' || !offsetHoverTargetId) return null;
+    return computeOffsetPreview(doc, offsetHoverTargetId, cursorWorld, offsetDistance, offsetContour);
+  }, [cursorWorld, doc, offsetContour, offsetDistance, offsetHoverTargetId, tool]);
 
   // Smart constraint recommendations when exactly 2 entities are selected
   const smartRecs = useMemo(() => {
@@ -3208,6 +3279,103 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       ctx.restore();
     }
 
+    // 7. Live Sketch Edit Overlays (TRIM / EXTEND / OFFSET)
+    if (tool === 'TRIM' && trimPreview) {
+      ctx.save();
+      ctx.strokeStyle = '#EF4444';
+      ctx.lineWidth = 4;
+      ctx.lineCap = 'round';
+      ctx.setLineDash([6, 4]);
+      if (trimPreview.kind === 'LINE') {
+        const sa = worldToScreen(trimPreview.removeStart.x, trimPreview.removeStart.y);
+        const sb = worldToScreen(trimPreview.removeEnd.x, trimPreview.removeEnd.y);
+        ctx.beginPath();
+        ctx.moveTo(sa.x, sa.y);
+        ctx.lineTo(sb.x, sb.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#EF4444';
+        for (const sp of [sa, sb]) {
+          ctx.beginPath();
+          ctx.arc(sp.x, sp.y, 3.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else {
+        const sc = worldToScreen(trimPreview.center.x, trimPreview.center.y);
+        const sr = trimPreview.radius * camera.scale;
+        ctx.beginPath();
+        ctx.arc(sc.x, sc.y, Math.max(1, sr), -trimPreview.removeStartAngle, -trimPreview.removeEndAngle, true);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    if (tool === 'EXTEND' && extendPreview) {
+      ctx.save();
+      ctx.strokeStyle = '#2563EB';
+      ctx.lineWidth = 2.6;
+      ctx.lineCap = 'round';
+      ctx.setLineDash([6, 4]);
+      if (extendPreview.kind === 'LINE') {
+        const sa = worldToScreen(extendPreview.fromPt.x, extendPreview.fromPt.y);
+        const sb = worldToScreen(extendPreview.toPt.x, extendPreview.toPt.y);
+        ctx.beginPath();
+        ctx.moveTo(sa.x, sa.y);
+        ctx.lineTo(sb.x, sb.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.strokeStyle = '#2563EB';
+        ctx.fillStyle = '#FFFFFF';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(sb.x, sb.y, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      } else {
+        const sc = worldToScreen(extendPreview.center.x, extendPreview.center.y);
+        const sr = extendPreview.radius * camera.scale;
+        ctx.beginPath();
+        ctx.arc(sc.x, sc.y, Math.max(1, sr), -extendPreview.extStartAngle, -extendPreview.extEndAngle, true);
+        ctx.stroke();
+        const st = worldToScreen(extendPreview.toPt.x, extendPreview.toPt.y);
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#2563EB';
+        ctx.beginPath();
+        ctx.arc(st.x, st.y, 4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    if (tool === 'OFFSET' && offsetPreview) {
+      ctx.save();
+      ctx.strokeStyle = '#0891B2';
+      ctx.lineWidth = 2.4;
+      ctx.lineCap = 'round';
+      ctx.setLineDash([6, 4]);
+      for (const item of offsetPreview.items) {
+        if (item.kind === 'LINE') {
+          const sa = worldToScreen(item.p1.x, item.p1.y);
+          const sb = worldToScreen(item.p2.x, item.p2.y);
+          ctx.beginPath();
+          ctx.moveTo(sa.x, sa.y);
+          ctx.lineTo(sb.x, sb.y);
+          ctx.stroke();
+        } else if (item.kind === 'CIRCLE') {
+          const sc = worldToScreen(item.center.x, item.center.y);
+          ctx.beginPath();
+          ctx.arc(sc.x, sc.y, Math.max(1, item.radius * camera.scale), 0, Math.PI * 2);
+          ctx.stroke();
+        } else {
+          const sc = worldToScreen(item.center.x, item.center.y);
+          ctx.beginPath();
+          ctx.arc(sc.x, sc.y, Math.max(1, item.radius * camera.scale), -item.startAngle, -item.endAngle, true);
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
+
     ctx.restore();
   }, [
     activeRotatePivot,
@@ -3231,6 +3399,7 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
     dofViewEnabled,
     editingGroupId,
     effectiveRotateEntityIds,
+    extendPreview,
     filterState,
     hoveredBooleanContour,
     hoveredConstraintId,
@@ -3242,6 +3411,7 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
     marqueeBox,
     marqueePreview,
     mirrorPickStep,
+    offsetPreview,
     parsedArrayParams,
     previewMirrorAxisId,
     rectStart,
@@ -3260,6 +3430,7 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
     smartRecs,
     solveResult,
     tool,
+    trimPreview,
     validArraySourceIds,
     validMirrorAxisId,
     validMirrorSourceIds,
@@ -3707,6 +3878,27 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       return;
     }
 
+    if (tool === 'TRIM') {
+      onTrimAtPoint?.(rawW, Math.max(4, 14 / camera.scale));
+      return;
+    }
+
+    if (tool === 'EXTEND') {
+      onExtendAtPoint?.(rawW, Math.max(4, 14 / camera.scale));
+      return;
+    }
+
+    if (tool === 'OFFSET') {
+      const targetId = offsetHoverTargetId ?? hitTest(sx, sy).entityId;
+      if (targetId) {
+        onOffsetEntity?.(targetId, rawW, offsetDistance, {
+          parametric: offsetParametric,
+          offsetContour,
+        });
+      }
+      return;
+    }
+
     if (tool === 'CHAMFER' || tool === 'FILLET') {
       const hit = hitTest(sx, sy);
       if (hit.entityId && doc.entities[hit.entityId]?.type === 'LINE') {
@@ -3757,7 +3949,7 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
             constraintType: c.type,
             sx,
             sy,
-            value: c.value.toFixed(1),
+            value: c.formula ? `=${c.formula}` : c.value.toFixed(1),
             label: CONSTRAINT_META[c.type].label,
             unit: c.type === 'ANGLE' ? '°' : 'mm',
           });
@@ -3902,7 +4094,15 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       return;
     }
 
-    if (tool === 'SELECT' || tool === 'CHAMFER' || tool === 'FILLET' || tool === 'DIMENSION') {
+    if (
+      tool === 'SELECT' ||
+      tool === 'CHAMFER' ||
+      tool === 'FILLET' ||
+      tool === 'DIMENSION' ||
+      tool === 'TRIM' ||
+      tool === 'EXTEND' ||
+      tool === 'OFFSET'
+    ) {
       const hit = hitTest(sx, sy);
       setHoveredEntityId(hit.entityId);
       setHoveredPointId(hit.pointId);
@@ -4484,7 +4684,7 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
           aria-label="布尔运算工具栏"
           data-testid="boolean-hud"
           onMouseDown={(e) => e.stopPropagation()}
-          className="absolute bottom-12 left-1/2 -translate-x-1/2 z-25 w-max max-w-[calc(100%-32px)] bg-white/92 backdrop-blur-md border border-slate-200 shadow-lg rounded-lg px-3 py-2 flex flex-col gap-1.5"
+          className="absolute bottom-14 left-1/2 -translate-x-1/2 z-25 w-max max-w-[calc(100%-32px)] bg-white/95 backdrop-blur-md border border-slate-200 shadow-lg rounded-lg px-3 py-2 flex flex-col gap-1.5"
         >
           <div className="flex items-center gap-2.5 flex-wrap">
             <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-900 whitespace-nowrap">
@@ -4613,6 +4813,9 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
             )}
             <button
               type="button"
+              role="switch"
+              aria-checked={booleanLivePreview}
+              aria-label="交互式实时预览模式"
               onClick={onToggleBooleanLivePreview}
               data-testid="boolean-hud-preview-badge"
               title="点击切换交互式实时预览模式"
@@ -5309,22 +5512,95 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
         </div>
       )}
 
-      {/* Inline Dimension Value Popover on Canvas */}
+      {/* Floating HUD for TRIM / EXTEND / OFFSET */}
+      {tool === 'OFFSET' && (
+        <div
+          data-testid="offset-tool-hud"
+          onMouseDown={(e) => e.stopPropagation()}
+          className="absolute top-14 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2.5 bg-white/95 backdrop-blur-xs border border-slate-200 rounded-md px-3 py-1.5 shadow-sm text-xs"
+        >
+          <span className="font-semibold text-cyan-700 whitespace-nowrap">等距偏移</span>
+          <label className="inline-flex items-center gap-1 text-slate-600 whitespace-nowrap">
+            <span>距离</span>
+            <input
+              type="number"
+              min="0.5"
+              step="1"
+              data-testid="offset-distance-input"
+              value={offsetDistance}
+              onChange={(e) => {
+                const v = parseFloat(e.target.value);
+                if (Number.isFinite(v) && v > 0) onChangeOffsetDistance?.(v);
+              }}
+              className="w-16 px-1.5 py-0.5 text-xs font-mono tabular-nums border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-cyan-600"
+            />
+            <span className="font-mono text-[11px] text-slate-400">mm</span>
+          </label>
+          <label className="inline-flex items-center gap-1 text-[11px] text-slate-700 cursor-pointer whitespace-nowrap">
+            <input
+              type="checkbox"
+              checked={offsetContour}
+              data-testid="offset-contour-checkbox"
+              onChange={(e) => setOffsetContour(e.target.checked)}
+              className="rounded border-slate-300 text-cyan-600 cursor-pointer"
+            />
+            整圈偏移
+          </label>
+          <label className="inline-flex items-center gap-1 text-[11px] text-slate-700 cursor-pointer whitespace-nowrap">
+            <input
+              type="checkbox"
+              checked={offsetParametric}
+              data-testid="offset-parametric-checkbox"
+              onChange={(e) => setOffsetParametric(e.target.checked)}
+              className="rounded border-slate-300 text-cyan-600 cursor-pointer"
+            />
+            绑定约束
+          </label>
+          <span className="text-[11px] text-slate-400 hidden md:inline whitespace-nowrap">
+            悬停偏移侧单击生成
+          </span>
+        </div>
+      )}
+
+      {(tool === 'TRIM' || tool === 'EXTEND') && (
+        <div
+          data-testid="trim-extend-hud"
+          className="absolute top-14 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 bg-white/95 backdrop-blur-xs border border-slate-200 rounded-md px-3 py-1.5 shadow-sm text-xs pointer-events-none"
+        >
+          <span className={`font-semibold whitespace-nowrap ${tool === 'TRIM' ? 'text-red-600' : 'text-blue-600'}`}>
+            {tool === 'TRIM' ? '修剪模式 (1)' : '延伸模式 (2)'}
+          </span>
+          <span className="text-slate-500 whitespace-nowrap">
+            {tool === 'TRIM'
+              ? '悬停两交点间的多余线段/圆弧（红色虚线预览）单击裁除'
+              : '悬停直线或圆弧端头附近（蓝色虚线预览）单击延伸至边界'}
+          </span>
+        </div>
+      )}
+
+      {/* Inline Dimension Value / Formula Popover on Canvas */}
       {inlineDim && (() => {
         const inlineAngleInfo =
           inlineDim.constraintType === 'ANGLE'
             ? analyzeAngleConstraintVisual(doc, inlineDim.constraintId)
             : null;
-        const popW = inlineAngleInfo ? 286 : 190;
+        const popW = inlineAngleInfo ? 286 : 230;
         const popH = inlineAngleInfo ? (inlineAngleInfo.visualMismatch ? 120 : 88) : 60;
         return (
           <form
             data-testid="inline-dim-popover"
             onSubmit={(e) => {
               e.preventDefault();
-              const val = parseFloat(inlineDim.value);
-              if (Number.isFinite(val) && val > 0) {
-                onEditDimensionValue(inlineDim.constraintId, val);
+              const trimmed = inlineDim.value.trim();
+              if (trimmed) {
+                if (onEditDimensionExpression) {
+                  onEditDimensionExpression(inlineDim.constraintId, trimmed);
+                } else {
+                  const val = parseFloat(trimmed);
+                  if (Number.isFinite(val) && val > 0) {
+                    onEditDimensionValue(inlineDim.constraintId, val);
+                  }
+                }
               }
               setInlineDim(null);
             }}
@@ -5339,13 +5615,13 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
                 {inlineDim.label}
               </span>
               <input
-                type="number"
-                step="0.5"
+                type="text"
                 autoFocus
-                aria-label="修改驱动尺寸数值"
+                aria-label="修改驱动尺寸数值或公式"
+                placeholder="数值或 W/2"
                 value={inlineDim.value}
                 onChange={(e) => setInlineDim({ ...inlineDim, value: e.target.value })}
-                className="w-20 px-1.5 py-0.5 text-xs font-mono tabular-nums border border-blue-500 rounded text-slate-900 focus:outline-none"
+                className="w-24 px-1.5 py-0.5 text-xs font-mono tabular-nums border border-blue-500 rounded text-slate-900 focus:outline-none"
               />
               <span className="text-[11px] font-mono text-slate-500">{inlineDim.unit}</span>
               <button
@@ -5441,105 +5717,143 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
         );
       })()}
 
-      {/* Bottom-left Coordinate & Legend Bar */}
-      <div className="absolute bottom-3 left-3 flex items-center gap-3 px-2.5 py-1 bg-white/95 border border-slate-200 rounded text-[11px] font-mono tabular-nums text-slate-600 pointer-events-none">
-        <span>
-          X: <strong className="text-slate-900 font-medium">{cursorWorld.x.toFixed(2)}</strong>
-        </span>
-        <span>
-          Y: <strong className="text-slate-900 font-medium">{cursorWorld.y.toFixed(2)}</strong> mm
-        </span>
-        <span className="text-slate-300">|</span>
-        {dofViewEnabled ? (
-          <>
-            <span className="font-sans text-slate-500">
-              <span className="text-green-600 font-semibold">—</span> 完全(0)
-            </span>
-            <span className="font-sans text-slate-500">
-              <span className="text-amber-600 font-semibold">—</span> 部分
-            </span>
-            <span className="font-sans text-slate-500">
-              <span className="text-red-600 font-semibold">—</span> 高自由度
-            </span>
-          </>
-        ) : (
-          <>
-            <span className="font-sans text-slate-500">
-              <span className="text-slate-900 font-semibold">—</span> 完全约束
-            </span>
-            <span className="font-sans text-slate-500">
-              <span className="text-blue-600 font-semibold">—</span> 欠约束
-            </span>
-          </>
-        )}
-      </div>
+      {/* Unified Bottom Status, Command Bar & Viewport Controls (zero-overlap flex row) */}
+      <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex items-center justify-between gap-2.5">
+        {/* Bottom-left Coordinate & Legend Bar */}
+        <div
+          data-testid="cad-coords-bar"
+          className="shrink-0 flex items-center gap-2.5 px-2.5 h-8 bg-white/95 border border-slate-200 rounded-md text-[11px] font-mono tabular-nums text-slate-600 shadow-xs"
+        >
+          <span className="whitespace-nowrap">
+            X: <strong className="text-slate-900 font-medium">{cursorWorld.x.toFixed(2)}</strong>
+          </span>
+          <span className="whitespace-nowrap">
+            Y: <strong className="text-slate-900 font-medium">{cursorWorld.y.toFixed(2)}</strong> mm
+          </span>
+          <span className="text-slate-300 hidden 2xl:inline">|</span>
+          {dofViewEnabled ? (
+            <div className="hidden 2xl:flex items-center gap-2">
+              <span className="font-sans text-slate-500 whitespace-nowrap">
+                <span className="text-green-600 font-semibold">—</span> 完全(0)
+              </span>
+              <span className="font-sans text-slate-500 whitespace-nowrap">
+                <span className="text-amber-600 font-semibold">—</span> 部分
+              </span>
+              <span className="font-sans text-slate-500 whitespace-nowrap">
+                <span className="text-red-600 font-semibold">—</span> 高自由度
+              </span>
+            </div>
+          ) : (
+            <div className="hidden 2xl:flex items-center gap-2">
+              <span className="font-sans text-slate-500 whitespace-nowrap">
+                <span className="text-slate-900 font-semibold">—</span> 完全约束
+              </span>
+              <span className="font-sans text-slate-500 whitespace-nowrap">
+                <span className="text-blue-600 font-semibold">—</span> 欠约束
+              </span>
+            </div>
+          )}
+        </div>
 
-      {/* Bottom-right Viewport Controls */}
-      <div className="absolute bottom-3 right-3 flex items-center gap-1 bg-white/95 border border-slate-200 rounded p-1">
-        <button
-          type="button"
-          onClick={() => setSnapEnabled((v) => !v)}
-          aria-label="切换对象捕捉"
-          aria-pressed={snapEnabled}
-          title="开启/关闭端点与网格捕捉"
-          className={`p-1.5 rounded cursor-pointer transition-colors ${
-            snapEnabled ? 'bg-slate-100 text-slate-900' : 'text-slate-400 hover:text-slate-700'
-          }`}
+        {/* Bottom-center Docked CAD Command & Exact Numeric Input Bar */}
+        {onExecuteCommand && (
+          <CommandBar
+            onExecuteCommand={onExecuteCommand}
+            activeToolLabel={
+              (
+                {
+                  SELECT: '选择',
+                  PAN: '平移',
+                  LINE: '直线',
+                  RECTANGLE: '矩形',
+                  CIRCLE: '圆',
+                  ARC: '圆弧',
+                  TRIM: '修剪',
+                  EXTEND: '延伸',
+                  OFFSET: `偏移 ${offsetDistance}mm`,
+                  FILLET: '倒圆角',
+                  CHAMFER: '倒角',
+                  ROTATE: '旋转',
+                  MIRROR: '镜像',
+                  ARRAY: '阵列',
+                  BOOLEAN: '布尔',
+                  DIMENSION: '尺寸',
+                } as Record<ToolMode, string>
+              )[tool]
+            }
+          />
+        )}
+
+        {/* Bottom-right Viewport Controls */}
+        <div
+          data-testid="cad-viewport-controls"
+          className="shrink-0 pointer-events-auto flex items-center gap-1 h-8 bg-white/95 border border-slate-200 rounded-md px-1 shadow-xs"
         >
-          <Crosshair className="w-3.5 h-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={() => setShowConstraints((v) => !v)}
-          aria-label="切换几何约束符号显示"
-          aria-pressed={showConstraints}
-          title="显示/隐藏约束图标"
-          className={`p-1.5 rounded cursor-pointer transition-colors ${
-            showConstraints ? 'bg-slate-100 text-slate-900' : 'text-slate-400 hover:text-slate-700'
-          }`}
-        >
-          <Eye className="w-3.5 h-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={() => setShowDimensions((v) => !v)}
-          aria-label="切换尺寸标注显示"
-          aria-pressed={showDimensions}
-          title="显示/隐藏尺寸标注"
-          className={`p-1.5 rounded cursor-pointer transition-colors ${
-            showDimensions ? 'bg-slate-100 text-slate-900' : 'text-slate-400 hover:text-slate-700'
-          }`}
-        >
-          <Ruler className="w-3.5 h-3.5" />
-        </button>
-        <div className="w-px h-4 bg-slate-200 mx-0.5" />
-        <button
-          type="button"
-          onClick={() => setCamera((c) => ({ ...c, scale: Math.min(25, c.scale * 1.25) }))}
-          aria-label="放大视图"
-          title="放大"
-          className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded cursor-pointer"
-        >
-          <ZoomIn className="w-3.5 h-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={() => setCamera((c) => ({ ...c, scale: Math.max(0.35, c.scale / 1.25) }))}
-          aria-label="缩小视图"
-          title="缩小"
-          className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded cursor-pointer"
-        >
-          <ZoomOut className="w-3.5 h-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={fitToDocument}
-          aria-label="居中适应画布"
-          title="适应视图"
-          className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded cursor-pointer"
-        >
-          <Maximize2 className="w-3.5 h-3.5" />
-        </button>
+          <button
+            type="button"
+            onClick={() => setSnapEnabled((v) => !v)}
+            aria-label="切换对象捕捉"
+            aria-pressed={snapEnabled}
+            title="开启/关闭端点与网格捕捉"
+            className={`p-1.5 rounded cursor-pointer transition-colors ${
+              snapEnabled ? 'bg-slate-100 text-slate-900' : 'text-slate-400 hover:text-slate-700'
+            }`}
+          >
+            <Crosshair className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowConstraints((v) => !v)}
+            aria-label="切换几何约束符号显示"
+            aria-pressed={showConstraints}
+            title="显示/隐藏约束图标"
+            className={`p-1.5 rounded cursor-pointer transition-colors ${
+              showConstraints ? 'bg-slate-100 text-slate-900' : 'text-slate-400 hover:text-slate-700'
+            }`}
+          >
+            <Eye className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowDimensions((v) => !v)}
+            aria-label="切换尺寸标注显示"
+            aria-pressed={showDimensions}
+            title="显示/隐藏尺寸标注"
+            className={`p-1.5 rounded cursor-pointer transition-colors ${
+              showDimensions ? 'bg-slate-100 text-slate-900' : 'text-slate-400 hover:text-slate-700'
+            }`}
+          >
+            <Ruler className="w-3.5 h-3.5" />
+          </button>
+          <div className="w-px h-4 bg-slate-200 mx-0.5" />
+          <button
+            type="button"
+            onClick={() => setCamera((c) => ({ ...c, scale: Math.min(25, c.scale * 1.25) }))}
+            aria-label="放大视图"
+            title="放大"
+            className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded cursor-pointer"
+          >
+            <ZoomIn className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setCamera((c) => ({ ...c, scale: Math.max(0.35, c.scale / 1.25) }))}
+            aria-label="缩小视图"
+            title="缩小"
+            className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded cursor-pointer"
+          >
+            <ZoomOut className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={fitToDocument}
+            aria-label="居中适应画布"
+            title="适应视图"
+            className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded cursor-pointer"
+          >
+            <Maximize2 className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
     </div>
   );

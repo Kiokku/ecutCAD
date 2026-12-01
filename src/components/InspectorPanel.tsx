@@ -103,6 +103,9 @@ interface InspectorPanelProps {
   onDeleteConstraint: (id: ConstraintId) => void;
   onDeleteEntity: (id: EntityId) => void;
   onEditDimensionValue: (id: ConstraintId, newValue: number) => void;
+  onEditDimensionExpression?: (id: ConstraintId, rawExpr: string) => void;
+  onUpsertParameter?: (name: string, expression: string) => boolean;
+  onDeleteParameter?: (name: string) => void;
   onSwitchAngleMode: (id: ConstraintId, action: AngleSwitchAction) => void;
   autoOptions: AutoConstrainOptions;
   onChangeAutoOptions: (next: AutoConstrainOptions) => void;
@@ -167,6 +170,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onDeleteConstraint,
   onDeleteEntity,
   onEditDimensionValue,
+  onEditDimensionExpression,
+  onUpsertParameter,
+  onDeleteParameter,
   onSwitchAngleMode,
   autoOptions,
   onChangeAutoOptions,
@@ -213,6 +219,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [rememberedGeoTypes, setRememberedGeoTypes] = useState<ConstraintType[]>([]);
   const [geoTypeGridExpanded, setGeoTypeGridExpanded] = useState<boolean>(false);
 
+  // Sketch parameter variable editor state
+  const [showAddParamForm, setShowAddParamForm] = useState<boolean>(false);
+  const [newParamName, setNewParamName] = useState<string>('');
+  const [newParamExpr, setNewParamExpr] = useState<string>('');
+  const [editingParamName, setEditingParamName] = useState<string | null>(null);
+  const [editingParamExpr, setEditingParamExpr] = useState<string>('');
+
+  const paramList = Object.values(doc.parameters ?? {});
   const allConstraints = Object.values(doc.constraints);
   const dimConstraints = allConstraints.filter((c) => CONSTRAINT_META[c.type].isDimensional);
   const geoConstraints = allConstraints.filter((c) => !CONSTRAINT_META[c.type].isDimensional);
@@ -269,9 +283,16 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       : null;
 
   const commitDimensionEdit = (c: CadConstraint) => {
-    const parsed = parseFloat(editingValue);
-    if (Number.isFinite(parsed) && parsed > 0) {
-      onEditDimensionValue(c.id, parsed);
+    const trimmed = editingValue.trim();
+    if (trimmed) {
+      if (onEditDimensionExpression) {
+        onEditDimensionExpression(c.id, trimmed);
+      } else {
+        const parsed = parseFloat(trimmed);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          onEditDimensionValue(c.id, parsed);
+        }
+      }
     }
     setEditingDimId(null);
   };
@@ -702,13 +723,162 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               )}
             </section>
 
+            {/* Named Sketch Parameters & Formula Variables */}
+            <section className="px-4 py-3 bg-white" data-testid="sketch-parameters-section">
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <h2 className="text-xs font-semibold text-slate-800 whitespace-nowrap">
+                  参数变量（<span className="font-mono tabular-nums">{paramList.length}</span>）
+                </h2>
+                {onUpsertParameter && (
+                  <button
+                    type="button"
+                    data-testid="add-param-toggle-btn"
+                    onClick={() => setShowAddParamForm((v) => !v)}
+                    className="inline-flex items-center gap-0.5 text-[11px] font-medium text-blue-600 hover:text-blue-800 cursor-pointer whitespace-nowrap"
+                  >
+                    <Plus className="w-3 h-3" />
+                    {showAddParamForm ? '收起' : '新增变量'}
+                  </button>
+                )}
+              </div>
+
+              {showAddParamForm && onUpsertParameter && (
+                <form
+                  data-testid="add-param-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (onUpsertParameter(newParamName, newParamExpr)) {
+                      setNewParamName('');
+                      setNewParamExpr('');
+                      setShowAddParamForm(false);
+                    }
+                  }}
+                  className="mb-2 flex items-center gap-1"
+                >
+                  <input
+                    type="text"
+                    value={newParamName}
+                    onChange={(e) => setNewParamName(e.target.value)}
+                    placeholder="名(如 W)"
+                    data-testid="new-param-name-input"
+                    aria-label="新参数名称"
+                    className="w-16 px-1.5 py-1 text-xs font-mono border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                  />
+                  <span className="text-xs font-mono text-slate-400">=</span>
+                  <input
+                    type="text"
+                    value={newParamExpr}
+                    onChange={(e) => setNewParamExpr(e.target.value)}
+                    placeholder="120 或 W*0.5"
+                    data-testid="new-param-expr-input"
+                    aria-label="新参数表达式"
+                    className="flex-1 min-w-0 px-1.5 py-1 text-xs font-mono border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                  />
+                  <button
+                    type="submit"
+                    data-testid="new-param-submit-btn"
+                    className="px-2 py-1 text-[11px] font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded cursor-pointer shrink-0"
+                  >
+                    确定
+                  </button>
+                </form>
+              )}
+
+              {paramList.length === 0 ? (
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  暂无命名变量。可新增变量（如 <span className="font-mono text-slate-600">W=120</span>）并在尺寸中输入公式 <span className="font-mono text-slate-600">W/2</span> 实现联动。
+                </p>
+              ) : (
+                <ul className="divide-y divide-slate-100" data-testid="sketch-parameters-list">
+                  {paramList.map((p) => {
+                    const isEditingParam = editingParamName === p.name;
+                    return (
+                      <li
+                        key={p.name}
+                        data-testid={`param-row-${p.name}`}
+                        className="py-1.5 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0 flex items-center gap-1.5">
+                          <span className="font-mono font-semibold text-indigo-700 shrink-0">
+                            {p.name}
+                          </span>
+                          <span className="text-slate-300">=</span>
+                          {isEditingParam ? (
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                if (onUpsertParameter && onUpsertParameter(p.name, editingParamExpr)) {
+                                  setEditingParamName(null);
+                                }
+                              }}
+                              className="flex items-center gap-1 min-w-0"
+                            >
+                              <input
+                                type="text"
+                                autoFocus
+                                value={editingParamExpr}
+                                data-testid={`edit-param-input-${p.name}`}
+                                aria-label={`编辑变量 ${p.name} 表达式`}
+                                onChange={(e) => setEditingParamExpr(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Escape') setEditingParamName(null);
+                                }}
+                                onBlur={() => {
+                                  if (onUpsertParameter && editingParamExpr.trim()) {
+                                    onUpsertParameter(p.name, editingParamExpr);
+                                  }
+                                  setEditingParamName(null);
+                                }}
+                                className="w-24 px-1.5 py-0.5 text-xs font-mono border border-blue-500 rounded bg-white text-slate-900 focus:outline-none"
+                              />
+                            </form>
+                          ) : (
+                            <button
+                              type="button"
+                              data-testid={`param-expr-btn-${p.name}`}
+                              onClick={() => {
+                                setEditingParamName(p.name);
+                                setEditingParamExpr(p.expression);
+                              }}
+                              title="点击编辑变量表达式"
+                              className="font-mono text-slate-700 hover:text-blue-700 truncate cursor-pointer"
+                            >
+                              {p.expression}
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span
+                            data-testid={`param-val-${p.name}`}
+                            className="font-mono tabular-nums text-[11px] text-slate-500"
+                          >
+                            {p.value.toFixed(1)}
+                          </span>
+                          {onDeleteParameter && (
+                            <button
+                              type="button"
+                              onClick={() => onDeleteParameter(p.name)}
+                              aria-label={`删除变量 ${p.name}`}
+                              className="p-0.5 text-slate-400 hover:text-red-600 cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
+
             {/* Dimensional Constraints Section */}
             <section className="p-4">
               <div className="flex items-center justify-between mb-2">
                 <h2 className="text-xs font-semibold text-slate-800">
                   驱动尺寸标注（{dimConstraints.length}）
                 </h2>
-                <span className="text-[11px] text-slate-400">点击数值即时修改</span>
+                <span className="text-[11px] text-slate-400">支持数值或公式</span>
               </div>
 
               {dimConstraints.length === 0 ? (
@@ -778,14 +948,18 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                                 className="flex items-center gap-1"
                               >
                                 <input
-                                  type="number"
-                                  step="0.5"
+                                  type="text"
                                   autoFocus
                                   aria-label={`编辑尺寸 ${c.id}`}
+                                  data-testid={`dim-edit-input-${c.id}`}
+                                  placeholder="数值或公式如 W/2"
                                   value={editingValue}
                                   onChange={(e) => setEditingValue(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Escape') setEditingDimId(null);
+                                  }}
                                   onBlur={() => commitDimensionEdit(c)}
-                                  className="w-16 px-1.5 py-0.5 text-xs font-mono tabular-nums border border-blue-500 rounded bg-white text-slate-900 focus:outline-none"
+                                  className="w-24 px-1.5 py-0.5 text-xs font-mono tabular-nums border border-blue-500 rounded bg-white text-slate-900 focus:outline-none"
                                 />
                                 <button
                                   type="submit"
@@ -798,13 +972,20 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                             ) : (
                               <button
                                 type="button"
+                                data-testid={`dim-value-btn-${c.id}`}
                                 onClick={() => {
                                   setEditingDimId(c.id);
-                                  setEditingValue((c.value ?? 0).toFixed(1));
+                                  setEditingValue(c.formula ? `=${c.formula}` : (c.value ?? 0).toFixed(1));
                                 }}
                                 aria-label={`修改 ${meta.label} ${targetLabel} 尺寸`}
-                                className="px-1.5 py-0.5 font-mono tabular-nums font-medium text-slate-900 hover:bg-amber-50 hover:text-amber-800 rounded transition-colors cursor-pointer"
+                                title={c.formula ? `公式: =${c.formula}（点击修改）` : '点击修改数值或输入公式（如 W/2）'}
+                                className="px-1.5 py-0.5 font-mono tabular-nums font-medium text-slate-900 hover:bg-amber-50 hover:text-amber-800 rounded transition-colors cursor-pointer text-right"
                               >
+                                {c.formula && (
+                                  <span className="text-[10px] text-indigo-600 mr-1 font-normal">
+                                    ={c.formula}
+                                  </span>
+                                )}
                                 {(c.value ?? 0).toFixed(1)} {unit}
                               </button>
                             )}
