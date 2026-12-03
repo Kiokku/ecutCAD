@@ -103,6 +103,46 @@
   animation: ecut-node-flash 0.55s ease-out both;
 }
 
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* ToolRail collapse/expand content & flyout motion (compositor-only, <= 200ms) */
+@keyframes toolrail-panel-enter {
+  0% {
+    opacity: 0.55;
+    transform: translateX(-5px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes toolrail-flyout-enter {
+  0% {
+    opacity: 0;
+    transform: translateX(-6px) scale(0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+.toolrail-panel-enter {
+  animation: toolrail-panel-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.toolrail-flyout-enter {
+  transform-origin: left center;
+  animation: toolrail-flyout-enter 150ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ecut-gleam-halo,
   .ecut-gleam-core,
@@ -110,5 +150,9 @@
     animation: none !important;
     opacity: 0 !important;
   }
-}
 
+  .toolrail-panel-enter,
+  .toolrail-flyout-enter {
+    animation: none !important;
+  }
+}

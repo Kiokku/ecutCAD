@@ -21,6 +21,7 @@ import {
   Trash2,
   PanelLeftClose,
   PanelLeftOpen,
+  ChevronsLeft,
 } from 'lucide-react';
 import { TOOL_SHORTCUTS } from '../cad/shortcuts';
 import {
@@ -88,9 +89,12 @@ export const ToolRail: React.FC<ToolRailProps> = ({
   const [mode, setMode] = useState<ToolRailMode>(() => loadStoredToolRailMode());
   const [lastUsedBySlot, setLastUsedBySlot] = useState<Partial<Record<string, ToolMode>>>({});
   const [openFlyoutSlotId, setOpenFlyoutSlotId] = useState<string | null>(null);
+  const [hasInteracted, setHasInteracted] = useState(false);
 
   const railRef = useRef<HTMLElement | null>(null);
   const closeTimerRef = useRef<number | null>(null);
+
+  const isExpanded = mode === 'PALETTE';
 
   // Sync last-used tool whenever active tool changes (via shortcut, command bar, or click)
   useEffect(() => {
@@ -140,6 +144,7 @@ export const ToolRail: React.FC<ToolRailProps> = ({
 
   const handleToggleMode = () => {
     const next = toggleToolRailMode(mode);
+    setHasInteracted(true);
     setMode(next);
     setOpenFlyoutSlotId(null);
     saveStoredToolRailMode(next);
@@ -151,140 +156,6 @@ export const ToolRail: React.FC<ToolRailProps> = ({
     setOpenFlyoutSlotId(null);
   };
 
-  // =========================================================================
-  // Plan B (Default): CADcraft-style 2-Column Toolset Palette (w-[144px])
-  // =========================================================================
-  if (mode === 'PALETTE') {
-    return (
-      <aside
-        ref={railRef}
-        data-testid="tool-rail"
-        data-rail-mode="PALETTE"
-        className="w-[144px] bg-white border-r border-slate-200 flex flex-col justify-between shrink-0 select-none z-20"
-        aria-label="绘图与修改工具箱"
-      >
-        {/* Compact Header Row with One-Click Collapse Toggle */}
-        <div className="flex flex-col min-h-0 flex-1">
-          <div className="h-8 px-2.5 border-b border-slate-100 flex items-center justify-between shrink-0">
-            <span className="text-[11px] font-semibold text-slate-600 tracking-wide whitespace-nowrap">
-              工具箱
-            </span>
-            <button
-              type="button"
-              onClick={handleToggleMode}
-              data-testid="toolrail-mode-toggle"
-              aria-label="折叠为单列弹出模式"
-              title="折叠为单列弹出模式（方案 A）"
-              className="p-1 rounded text-slate-400 hover:text-slate-800 hover:bg-slate-100 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
-            >
-              <PanelLeftClose className="w-3.5 h-3.5" />
-            </button>
-          </div>
-
-          {/* 2-Column Grouped Tool Grid (8 compact rows total, zero scrolling on desktop) */}
-          <div className="flex-1 overflow-y-auto no-scrollbar px-2 py-2 space-y-2.5">
-            {TOOL_PALETTE_SECTIONS.map((section, sectionIdx) => (
-              <div key={section.id} className={sectionIdx > 0 ? 'pt-2 border-t border-slate-100' : ''}>
-                <div className="px-0.5 mb-1.5 flex items-center justify-between">
-                  <span className="text-[10px] font-medium text-slate-400 tracking-wide whitespace-nowrap">
-                    {section.label}
-                  </span>
-                </div>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {section.tools.map((toolId) => {
-                    const item = TOOL_META[toolId];
-                    const Icon = item.icon;
-                    const active = tool === item.id;
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => onSelectTool(item.id)}
-                        aria-label={`${item.label} (${item.shortcut})`}
-                        aria-pressed={active}
-                        title={`${item.label} [快捷键 ${item.shortcut}]`}
-                        data-testid={`tool-${item.id.toLowerCase()}`}
-                        className={`h-[34px] px-1.5 rounded-md border flex items-center justify-between gap-1 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
-                          active
-                            ? 'bg-blue-600 border-blue-600 text-white shadow-2xs'
-                            : 'bg-white border-slate-200/80 text-slate-700 hover:bg-slate-50 hover:border-slate-300 hover:text-slate-900'
-                        }`}
-                      >
-                        <span className="flex items-center gap-1 min-w-0">
-                          <Icon className="w-3.5 h-3.5 shrink-0" />
-                          <span className="text-[11px] font-medium leading-none whitespace-nowrap">
-                            {item.compactLabel}
-                          </span>
-                        </span>
-                        <span
-                          aria-hidden="true"
-                          className={`text-[9px] font-mono font-semibold leading-none shrink-0 ${
-                            active ? 'text-blue-200' : 'text-slate-400'
-                          }`}
-                        >
-                          {item.shortcut}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-
-        {/* Horizontal Bottom Edit Bar (Undo / Redo / Delete side-by-side) */}
-        <div className="px-2 py-2 border-t border-slate-200 grid grid-cols-3 gap-1 shrink-0 bg-slate-50/40">
-          <button
-            type="button"
-            onClick={onUndo}
-            disabled={!canUndo}
-            aria-label="撤销 (Ctrl+Z)"
-            title="撤销 [Ctrl+Z]"
-            className={`h-8 rounded-md border flex items-center justify-center transition-colors ${
-              canUndo
-                ? 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900 cursor-pointer'
-                : 'bg-slate-50/60 border-transparent text-slate-300 cursor-not-allowed'
-            }`}
-          >
-            <Undo2 className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={onRedo}
-            disabled={!canRedo}
-            aria-label="重做 (Ctrl+Y)"
-            title="重做 [Ctrl+Y]"
-            className={`h-8 rounded-md border flex items-center justify-center transition-colors ${
-              canRedo
-                ? 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900 cursor-pointer'
-                : 'bg-slate-50/60 border-transparent text-slate-300 cursor-not-allowed'
-            }`}
-          >
-            <Redo2 className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={onDeleteSelected}
-            disabled={!hasSelection}
-            aria-label="删除所选图元 (Delete)"
-            title="删除所选 [Delete]"
-            className={`h-8 rounded-md border flex items-center justify-center transition-colors ${
-              hasSelection
-                ? 'bg-white border-slate-200 text-slate-600 hover:bg-red-50 hover:border-red-200 hover:text-red-600 cursor-pointer'
-                : 'bg-slate-50/60 border-transparent text-slate-300 cursor-not-allowed'
-            }`}
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      </aside>
-    );
-  }
-
-  // =========================================================================
-  // Plan A (Collapsed): Clean Single-Column 10-Slot Flyout Rail (w-[66px])
-  // =========================================================================
   const renderFlyoutGroup = (group: ToolFlyoutSlot['group']) =>
     TOOL_FLYOUT_SLOTS.filter((slot) => slot.group === group).map((slot) => {
       const displayToolId = resolveSlotDisplayTool(slot, tool, lastUsedBySlot);
@@ -331,7 +202,7 @@ export const ToolRail: React.FC<ToolRailProps> = ({
             }
             data-testid={`tool-${displayToolId.toLowerCase()}`}
             data-slot-id={slot.id}
-            className={`relative w-[54px] h-[38px] rounded-md flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+            className={`relative w-[54px] h-[36px] rounded-md flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
               active
                 ? 'bg-blue-600 text-white shadow-2xs'
                 : isOpen
@@ -347,7 +218,7 @@ export const ToolRail: React.FC<ToolRailProps> = ({
             >
               {item.shortcut}
             </span>
-            <Icon className="w-4 h-4 mt-0.5" />
+            <Icon className="w-3.5 h-3.5 mt-0.5" />
             <span className="text-[10px] leading-none font-medium whitespace-nowrap">
               {item.compactLabel}
             </span>
@@ -370,7 +241,7 @@ export const ToolRail: React.FC<ToolRailProps> = ({
               data-testid={`tool-flyout-${slot.id}`}
               onMouseEnter={clearCloseTimer}
               onMouseLeave={scheduleFlyoutClose}
-              className="absolute left-full top-0 ml-1.5 z-30 bg-white border border-slate-200 rounded-lg shadow-lg p-1 flex items-center gap-1 whitespace-nowrap"
+              className="toolrail-flyout-enter absolute left-full top-0 ml-1.5 z-30 bg-white border border-slate-200 rounded-lg shadow-lg p-1 flex items-center gap-1 whitespace-nowrap"
             >
               {slot.tools.map((memberId) => {
                 const member = TOOL_META[memberId];
@@ -414,81 +285,237 @@ export const ToolRail: React.FC<ToolRailProps> = ({
     <aside
       ref={railRef}
       data-testid="tool-rail"
-      data-rail-mode="FLYOUT"
-      className="w-[66px] bg-white border-r border-slate-200 flex flex-col items-center justify-between shrink-0 select-none z-20 overflow-visible"
+      data-rail-mode={mode}
       aria-label="绘图与修改工具箱"
+      className={`relative bg-white border-r border-slate-200 flex flex-col justify-between shrink-0 select-none z-20 transition-[width] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none ${
+        isExpanded ? 'w-[144px] overflow-hidden' : 'w-[66px] overflow-visible'
+      }`}
     >
-      <div className="flex flex-col items-center w-full">
-        {/* Top Expand Toggle */}
-        <div className="h-8 w-full border-b border-slate-100 flex items-center justify-center shrink-0">
+      {/* Top Header Row + Main Tools Region */}
+      <div className="flex flex-col min-h-0 flex-1 w-full">
+        <div
+          className={`h-8 border-b border-slate-100 flex items-center shrink-0 transition-[padding] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none ${
+            isExpanded ? 'px-2.5 justify-between' : 'px-0 justify-center'
+          }`}
+        >
+          {isExpanded && (
+            <span className="text-[11px] font-semibold text-slate-600 tracking-wide whitespace-nowrap">
+              工具箱
+            </span>
+          )}
           <button
             type="button"
             onClick={handleToggleMode}
             data-testid="toolrail-mode-toggle"
-            aria-label="展开为双列工具箱"
-            title="展开为双列工具箱（方案 B）"
+            aria-expanded={isExpanded}
+            aria-controls="toolrail-tools-region"
+            aria-label={isExpanded ? '收缩为单列弹出模式' : '展开为双列工具箱'}
+            title={isExpanded ? '收缩为单列弹出模式（方案 A）' : '展开为双列工具箱（方案 B）'}
             className="p-1.5 rounded text-slate-400 hover:text-slate-800 hover:bg-slate-100 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
-            <PanelLeftOpen className="w-3.5 h-3.5" />
+            {isExpanded ? (
+              <PanelLeftClose className="w-3.5 h-3.5" />
+            ) : (
+              <PanelLeftOpen className="w-3.5 h-3.5" />
+            )}
           </button>
         </div>
 
-        {/* 10 Spacious Single-Column Slots (zero scrolling needed) */}
-        <div className="flex flex-col items-center gap-1 py-2">
-          {renderFlyoutGroup('nav')}
-          <div className="w-8 h-px bg-slate-200 my-1 shrink-0" />
-          {renderFlyoutGroup('draw')}
-          <div className="w-8 h-px bg-slate-200 my-1 shrink-0" />
-          {renderFlyoutGroup('modify')}
+        {/* Tools Region: switches cleanly between Plan B (2-col palette) and Plan A (1-col flyout rail) */}
+        <div
+          id="toolrail-tools-region"
+          key={mode}
+          className={`flex-1 min-h-0 w-full ${hasInteracted ? 'toolrail-panel-enter' : ''} ${
+            isExpanded ? 'overflow-y-auto overflow-x-hidden no-scrollbar' : 'overflow-visible'
+          }`}
+        >
+          {isExpanded ? (
+            <div className="min-w-[144px] px-2 py-2 space-y-2.5">
+              {TOOL_PALETTE_SECTIONS.map((section, sectionIdx) => (
+                <div
+                  key={section.id}
+                  className={sectionIdx > 0 ? 'pt-2 border-t border-slate-100' : ''}
+                >
+                  <div className="px-0.5 mb-1.5 flex items-center justify-between">
+                    <span className="text-[10px] font-medium text-slate-400 tracking-wide whitespace-nowrap">
+                      {section.label}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {section.tools.map((toolId) => {
+                      const item = TOOL_META[toolId];
+                      const Icon = item.icon;
+                      const active = tool === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => onSelectTool(item.id)}
+                          aria-label={`${item.label} (${item.shortcut})`}
+                          aria-pressed={active}
+                          title={`${item.label} [快捷键 ${item.shortcut}]`}
+                          data-testid={`tool-${item.id.toLowerCase()}`}
+                          className={`h-[34px] px-1.5 rounded-md border flex items-center justify-between gap-1 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                            active
+                              ? 'bg-blue-600 border-blue-600 text-white shadow-2xs'
+                              : 'bg-white border-slate-200/80 text-slate-700 hover:bg-slate-50 hover:border-slate-300 hover:text-slate-900'
+                          }`}
+                        >
+                          <span className="flex items-center gap-1 min-w-0">
+                            <Icon className="w-3.5 h-3.5 shrink-0" />
+                            <span className="text-[11px] font-medium leading-none whitespace-nowrap">
+                              {item.compactLabel}
+                            </span>
+                          </span>
+                          <span
+                            aria-hidden="true"
+                            className={`text-[9px] font-mono font-semibold leading-none shrink-0 ${
+                              active ? 'text-blue-200' : 'text-slate-400'
+                            }`}
+                          >
+                            {item.shortcut}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="flex flex-col items-center gap-1 py-1.5">
+              {renderFlyoutGroup('nav')}
+              <div className="w-8 h-px bg-slate-200 my-0.5 shrink-0" />
+              {renderFlyoutGroup('draw')}
+              <div className="w-8 h-px bg-slate-200 my-0.5 shrink-0" />
+              {renderFlyoutGroup('modify')}
+            </div>
+          )}
         </div>
       </div>
 
-      {/* Compact Bottom Edit Controls */}
-      <div className="w-full px-1.5 py-2 border-t border-slate-200 flex flex-col gap-1 bg-slate-50/40 shrink-0">
-        <div className="grid grid-cols-2 gap-1">
+      {/* Bottom Footer: Edit Controls + Dedicated Expand/Collapse Switch */}
+      <div className="w-full border-t border-slate-200 bg-slate-50/40 shrink-0">
+        {isExpanded ? (
+          <div className="px-2 py-2 grid grid-cols-3 gap-1">
+            <button
+              type="button"
+              onClick={onUndo}
+              disabled={!canUndo}
+              aria-label="撤销 (Ctrl+Z)"
+              title="撤销 [Ctrl+Z]"
+              className={`h-8 rounded-md border flex items-center justify-center transition-colors ${
+                canUndo
+                  ? 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900 cursor-pointer'
+                  : 'bg-slate-50/60 border-transparent text-slate-300 cursor-not-allowed'
+              }`}
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={onRedo}
+              disabled={!canRedo}
+              aria-label="重做 (Ctrl+Y)"
+              title="重做 [Ctrl+Y]"
+              className={`h-8 rounded-md border flex items-center justify-center transition-colors ${
+                canRedo
+                  ? 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900 cursor-pointer'
+                  : 'bg-slate-50/60 border-transparent text-slate-300 cursor-not-allowed'
+              }`}
+            >
+              <Redo2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={onDeleteSelected}
+              disabled={!hasSelection}
+              aria-label="删除所选图元 (Delete)"
+              title="删除所选 [Delete]"
+              className={`h-8 rounded-md border flex items-center justify-center transition-colors ${
+                hasSelection
+                  ? 'bg-white border-slate-200 text-slate-600 hover:bg-red-50 hover:border-red-200 hover:text-red-600 cursor-pointer'
+                  : 'bg-slate-50/60 border-transparent text-slate-300 cursor-not-allowed'
+              }`}
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        ) : (
+          <div className="px-1.5 py-1.5 flex flex-col gap-1">
+            <div className="grid grid-cols-2 gap-1">
+              <button
+                type="button"
+                onClick={onUndo}
+                disabled={!canUndo}
+                aria-label="撤销 (Ctrl+Z)"
+                title="撤销 [Ctrl+Z]"
+                className={`h-7 rounded border flex items-center justify-center transition-colors ${
+                  canUndo
+                    ? 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900 cursor-pointer'
+                    : 'bg-transparent border-transparent text-slate-300 cursor-not-allowed'
+                }`}
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={onRedo}
+                disabled={!canRedo}
+                aria-label="重做 (Ctrl+Y)"
+                title="重做 [Ctrl+Y]"
+                className={`h-7 rounded border flex items-center justify-center transition-colors ${
+                  canRedo
+                    ? 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900 cursor-pointer'
+                    : 'bg-transparent border-transparent text-slate-300 cursor-not-allowed'
+                }`}
+              >
+                <Redo2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={onDeleteSelected}
+              disabled={!hasSelection}
+              aria-label="删除所选图元 (Delete)"
+              title="删除所选 [Delete]"
+              className={`w-full h-7 rounded border flex items-center justify-center transition-colors ${
+                hasSelection
+                  ? 'bg-white border-slate-200 text-slate-600 hover:bg-red-50 hover:border-red-200 hover:text-red-600 cursor-pointer'
+                  : 'bg-transparent border-transparent text-slate-300 cursor-not-allowed'
+              }`}
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Bottom Expand / Collapse Toggle Bar */}
+        <div className="border-t border-slate-200/80">
           <button
             type="button"
-            onClick={onUndo}
-            disabled={!canUndo}
-            aria-label="撤销 (Ctrl+Z)"
-            title="撤销 [Ctrl+Z]"
-            className={`h-7 rounded border flex items-center justify-center transition-colors ${
-              canUndo
-                ? 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900 cursor-pointer'
-                : 'bg-transparent border-transparent text-slate-300 cursor-not-allowed'
-            }`}
+            onClick={handleToggleMode}
+            data-testid="toolrail-bottom-toggle"
+            aria-expanded={isExpanded}
+            aria-controls="toolrail-tools-region"
+            aria-label={isExpanded ? '收缩工具栏为单列模式' : '展开工具栏为双列模式'}
+            title={
+              isExpanded
+                ? '收缩工具栏为单列模式，节省绘图空间'
+                : '展开工具栏为双列模式，显示全部工具'
+            }
+            className="w-full h-8 px-2 flex items-center justify-center gap-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100/90 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-600"
           >
-            <Undo2 className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={onRedo}
-            disabled={!canRedo}
-            aria-label="重做 (Ctrl+Y)"
-            title="重做 [Ctrl+Y]"
-            className={`h-7 rounded border flex items-center justify-center transition-colors ${
-              canRedo
-                ? 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900 cursor-pointer'
-                : 'bg-transparent border-transparent text-slate-300 cursor-not-allowed'
-            }`}
-          >
-            <Redo2 className="w-3.5 h-3.5" />
+            <ChevronsLeft
+              className={`w-3.5 h-3.5 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none ${
+                isExpanded ? 'rotate-0' : 'rotate-180'
+              }`}
+            />
+            <span className="text-[11px] font-medium leading-none whitespace-nowrap">
+              {isExpanded ? '收缩栏' : '展开'}
+            </span>
           </button>
         </div>
-        <button
-          type="button"
-          onClick={onDeleteSelected}
-          disabled={!hasSelection}
-          aria-label="删除所选图元 (Delete)"
-          title="删除所选 [Delete]"
-          className={`w-full h-7 rounded border flex items-center justify-center transition-colors ${
-            hasSelection
-              ? 'bg-white border-slate-200 text-slate-600 hover:bg-red-50 hover:border-red-200 hover:text-red-600 cursor-pointer'
-              : 'bg-transparent border-transparent text-slate-300 cursor-not-allowed'
-          }`}
-        >
-          <Trash2 className="w-3.5 h-3.5" />
-        </button>
       </div>
     </aside>
   );
